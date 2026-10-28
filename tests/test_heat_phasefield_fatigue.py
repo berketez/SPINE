@@ -171,7 +171,7 @@ def test_hasar_geri_donmez():
     d_onceki = 0.4 * torch.ones(64, 64, dtype=DT)
     psi_sifir = torch.zeros(64, 64, dtype=DT)
 
-    d_yeni, _ = pf.solve_damage(psi_sifir, d_onceki, mode="at2", n_iter=4)
+    d_yeni, _ = pf.solve_damage(psi_sifir, d_onceki, mode="at2")
     assert (d_yeni >= d_onceki - 1e-12).all(), "hasar geri döndü"
 
 
@@ -182,8 +182,8 @@ def test_hasar_enerjiyle_artar():
     kucuk = 1e3 * torch.ones(64, 64, dtype=DT)
     buyuk = 1e5 * torch.ones(64, 64, dtype=DT)
 
-    d_k, _ = pf.solve_damage(kucuk, d0, mode="at2", n_iter=6)
-    d_b, _ = pf.solve_damage(buyuk, d0, mode="at2", n_iter=6)
+    d_k, _ = pf.solve_damage(kucuk, d0, mode="at2")
+    d_b, _ = pf.solve_damage(buyuk, d0, mode="at2")
     assert d_b.mean().item() > d_k.mean().item()
 
 
@@ -222,6 +222,138 @@ def test_hasar_gecersiz_mod():
     with pytest.raises(ValueError):
         pf.solve_damage(torch.zeros(64, 64, dtype=DT),
                         torch.zeros(64, 64, dtype=DT), mode="at1")
+
+
+# --- AT2 çözücüsü, bağımsız referanslarla (denetim 2026-10-27, B3) ----------
+# Eski çözücü değişken katsayıyı ortalamasıyla bölüp sabit-nokta yinelemesi
+# yapıyordu. α'nın tepesi ortalamanın ~2 katını aşınca yineleme büzülmüyordu ve
+# iterasyon artırmak hatayı azaltmıyordu: çatlak şeridinde max|Δd| = 0,42,
+# dar tepede 0,57 (8, 64 ve 512 iterasyonda aynı).
+
+def _at2_yogun_cozum(pf, s):
+    r"""(1+s)·d − ℓ²∇²d = s denkleminin yoğun matrisle doğrudan çözümü.
+
+    Ayrıklaştırma nöronunkiyle aynıdır (spektral −∇², periyodik) ama çözüm
+    yinelemesiz `torch.linalg.solve` ile yapılır: çözücüden bağımsız referans.
+    """
+    N = s.shape[-1]
+    n = N * N
+    birim = torch.eye(n, dtype=DT).reshape(n, N, N)
+    k2 = pf.spectral_ops.k_squared.to(DT)
+    K = torch.fft.ifft2(k2 * torch.fft.fft2(birim)).real.reshape(n, n)
+    A = torch.diag((1.0 + s).reshape(-1)) + pf.ell ** 2 * K
+    return torch.linalg.solve(A, s.reshape(-1)).reshape(N, N)
+
+
+def _catlak_enerjisi(N, L, tepe=4e5):
+    """Ucu merkezde biten yatay şerit: çatlak önündeki enerji yığılması."""
+    x = torch.arange(N, dtype=DT) * L / N
+    X, Y = torch.meshgrid(x, x, indexing="ij")
+    serit = torch.exp(-(Y - L / 2) ** 2 / (2 * (1.5 * L / N) ** 2))
+    return tepe * serit * torch.sigmoid((L / 2 - X) / (L / N))
+
+
+def _dar_tepe_enerjisi(N, L, tepe=5e5):
+    """İki ızgara aralığı genişliğinde Gauss tepe (α_max/α_ort ≈ 17)."""
+    x = torch.arange(N, dtype=DT) * L / N
+    X, Y = torch.meshgrid(x, x, indexing="ij")
+    return tepe * torch.exp(-((X - L / 2) ** 2 + (Y - L / 2) ** 2) / (2 * (2.0 * L / N) ** 2))
+
+
+def _at2_noronu(N, G_c=2700.0, dtype=DT):
+    pf = PhaseFieldNeuron(resolution=N, Lx=1.0, Ly=1.0, ell=2.5 / N, G_c=G_c)
+    return pf.to(dtype)
+
+
+def test_at2_homojen_alanda_kapali_form():
+    r"""Sabit ψ⁺'da ∇²d = 0, dolayısıyla d = s/(1+s), s = 2ℓψ⁺/G_c (elle çözülür)."""
+    N = 32
+    pf = _at2_noronu(N)
+    d0 = torch.zeros(N, N, dtype=DT)
+    for s in (0.2, 0.5, 1.0, 5.0, 50.0):
+        psi = s * pf.G_c.item() / (2 * pf.ell) * torch.ones(N, N, dtype=DT)
+        d, _ = pf.solve_damage(psi, d0, mode="at2")
+        assert abs(d.mean().item() - s / (1 + s)) < 1e-12, s
+        assert (d.max() - d.min()).item() < 1e-12, s
+
+
+@pytest.mark.parametrize("alan", [_catlak_enerjisi, _dar_tepe_enerjisi])
+def test_at2_dogrudan_cozumle_ayni(alan):
+    """Yüksek α kontrastında çözüm, yoğun doğrudan çözüme makine hassasiyetinde eşit."""
+    N = 32
+    pf = _at2_noronu(N)
+    psi = alan(N, 1.0)
+    d, _ = pf.solve_damage(psi, torch.zeros_like(psi), mode="at2")
+    d_ref = _at2_yogun_cozum(pf, 2 * pf.ell * psi / pf.G_c)
+    assert (d - d_ref).abs().max().item() < 1e-9
+    assert pf.last_info["converged"]
+
+
+def test_at2_yakinsamazsa_uyarir():
+    """İterasyon sınırına takılan çözüm sessizce dönmez."""
+    N = 32
+    pf = _at2_noronu(N)
+    psi = _catlak_enerjisi(N, 1.0)
+    with pytest.warns(UserWarning, match="yakınsamadı"):
+        pf.solve_damage(psi, torch.zeros_like(psi), mode="at2", max_iter=2)
+    assert not pf.last_info["converged"]
+
+
+def test_at2_Gc_gradyani_sonlu_farkla_uyusur():
+    """AT2 modunda da G_c'ye gradyan akar ve merkezi farkla uyuşur."""
+    N = 24
+    pf = _at2_noronu(N)
+    psi = _catlak_enerjisi(N, 1.0)
+    d0 = torch.zeros_like(psi)
+
+    def J(gc):
+        d, _ = pf.solve_damage(psi, d0, G_c=gc, mode="at2")
+        return d.sum()
+
+    gc = torch.tensor(2700.0, dtype=DT, requires_grad=True)
+    J(gc).backward()
+    h = 2.7
+    fark = (J(torch.tensor(2700.0 + h, dtype=DT))
+            - J(torch.tensor(2700.0 - h, dtype=DT))).item() / (2 * h)
+    assert gc.grad.item() < 0, "tokluk arttıkça hasar azalmalı"
+    assert abs(gc.grad.item() - fark) / abs(fark) < 1e-5
+
+
+def test_at2_float32_float64_referansina_yakin():
+    N = 32
+    psi = _catlak_enerjisi(N, 1.0)
+    pf64 = _at2_noronu(N)
+    pf32 = _at2_noronu(N, dtype=torch.float32)
+    d64, _ = pf64.solve_damage(psi, torch.zeros_like(psi), mode="at2")
+    d32, _ = pf32.solve_damage(psi.float(), torch.zeros(N, N), mode="at2")
+    assert pf32.last_info["converged"]
+    assert (d32.double() - d64).abs().max().item() < 1e-4
+
+
+def test_at2_batch_ornek_basina_cozer():
+    """Batch içindeki her örnek kendi başına çözülmüş gibi çıkar."""
+    N = 24
+    pf = _at2_noronu(N)
+    a = _catlak_enerjisi(N, 1.0)
+    b = 0.3 * _dar_tepe_enerjisi(N, 1.0)
+    d0 = torch.zeros(N, N, dtype=DT)
+    d_batch, _ = pf.solve_damage(torch.stack([a, b]), torch.stack([d0, d0]), mode="at2")
+    d_a, _ = pf.solve_damage(a, d0, mode="at2")
+    d_b, _ = pf.solve_damage(b, d0, mode="at2")
+    assert (d_batch[0] - d_a).abs().max().item() < 1e-9
+    assert (d_batch[1] - d_b).abs().max().item() < 1e-9
+
+
+def test_at2_yalniz_linear_parametreleri_reddedilir():
+    """soft_clamp at2'de hata, n_iter/relax ise anlamsız olduğu için uyarı verir."""
+    N = 16
+    pf = _at2_noronu(N)
+    psi = 1e4 * torch.ones(N, N, dtype=DT)
+    d0 = torch.zeros(N, N, dtype=DT)
+    with pytest.raises(ValueError):
+        pf.solve_damage(psi, d0, mode="at2", soft_clamp=True)
+    with pytest.warns(UserWarning, match="n_iter"):
+        pf.solve_damage(psi, d0, mode="at2", n_iter=8)
 
 
 # =============================================================================

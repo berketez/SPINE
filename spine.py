@@ -2298,16 +2298,19 @@ class PhaseFieldNeuron(nn.Module):
     çatlağın GERİ DÖNMEMESİNİ (irreversibility) sağlar — yük kalksa bile
     hasar kaybolmaz.
 
-    Denklem Helmholtz tipindedir ve FFT ile çözülür: sabit katsayılı kısım
-    frekans uzayında doğrudan bölünür, uzayda değişen kısım sabit-nokta
-    yinelemesiyle taşınır.
+    Denklem Helmholtz tipindedir; −∇² spektral (FFT) olarak uygulanır, yani
+    hasar alanı için sınır koşulu periyodiktir (kenara yakın çatlak karşı
+    kenarla etkileşir).
 
     İki mod:
-      • mode='at2'    : yukarıdaki tam form (sol tarafta H'ye bağlı katsayı)
+      • mode='at2'    : yukarıdaki tam form. Sol taraftaki α = 1 + 2ℓH/G_c
+                        uzayda değiştiği için önkoşullu eşlenik gradyanla (PCG)
+                        toleransa kadar çözülür (bkz. `_solve_at2_pcg`).
       • mode='linear' : α ≡ 1 alan lineerleştirilmiş form,
                         d - ℓ²∇²d = 2ℓH/G_c
-        İkincisi daha yumuşak ve gradyan açısından daha kararlıdır; ters
-        problemde (G_c kestirimi) tercih edilir.
+        Sabit katsayılı olduğu için tek FFT bölmesiyle çözülür; ters
+        problemde (G_c kestirimi) tercih edilir. Tam formdan farklıdır:
+        homojen hâlde d = s yerine d = s/(1+s) (s = 2ℓH/G_c).
 
     G_c tensör olabilir ve ona göre türev alınabilir — 45 malzemelik
     tersine mühendislikte kırılma tokluğunun kestirilebilmesinin sebebi budur.
@@ -2376,35 +2379,44 @@ class PhaseFieldNeuron(nn.Module):
                      history_H: Optional[torch.Tensor] = None,
                      G_c: Optional[torch.Tensor] = None,
                      mode: str = "at2",
-                     n_iter: int = 8,
+                     n_iter: Optional[int] = None,
                      relax: float = 1.0,
                      source_cap: Optional[float] = None,
                      soft_clamp: bool = False,
                      explain: bool = False,
-                     label: str = "") -> Tuple[torch.Tensor, torch.Tensor]:
+                     label: str = "",
+                     tol: Optional[float] = None,
+                     max_iter: int = 500) -> Tuple[torch.Tensor, torch.Tensor]:
         r"""
         Hasar alanını bir adım ilerlet.
 
         Args:
-            psi_plus: Çekme enerji yoğunluğu alanı ψ⁺.
+            psi_plus: Çekme enerji yoğunluğu alanı ψ⁺ ([N,N] ya da [B,N,N]).
             d_prev: Önceki hasar alanı.
             history_H: Tarihçe alanı; None ise ψ⁺ ile başlatılır.
             G_c: Kırılma tokluğu; None ise modülün değeri (ters problemde
                 dışarıdan optimize edilen tensör buradan geçirilir).
             mode: 'at2' (tam) veya 'linear' (α≡1).
-            n_iter: Sabit-nokta yineleme sayısı.
-            relax: Gevşetme katsayısı (0<relax≤1); 1 tam güncelleme.
+            n_iter: Yalnız 'linear': yineleme sayısı (varsayılan 8).
+            relax: Yalnız 'linear': gevşetme katsayısı (0<relax≤1).
             source_cap: Kaynak terimine üst sınır (G_c çok küçükken
                 sayısal patlamayı önler).
-            soft_clamp: True ise [0,1] kısıtı sigmoid ile yumuşak uygulanır
-                (gradyan her yerde akar); False ise sert clamp.
+            soft_clamp: Yalnız 'linear': True ise [0,1] kısıtı sigmoid ile
+                yumuşak uygulanır (gradyan her yerde akar); False ise sert clamp.
             explain: True ise adımlar yazdırılır.
+            tol: Yalnız 'at2': PCG durma ölçütü, göreli rezidü ‖s − A·d‖/‖s‖.
+                None ise float64'te 1e-10, float32'de 1e-5.
+            max_iter: Yalnız 'at2': PCG iterasyon sınırı; aşılırsa uyarı verilir.
 
         Returns:
-            (d_yeni, H): güncel hasar alanı ve tarihçe.
+            (d_yeni, H): güncel hasar alanı ve tarihçe. Çözücü bilgisi
+            (iterasyon, rezidü, yakınsadı mı) `self.last_info` içindedir.
         """
         if mode not in ("at2", "linear"):
             raise ValueError("mode 'at2' veya 'linear' olmalı.")
+        if mode == "at2" and soft_clamp:
+            raise ValueError("soft_clamp yalnız 'linear' modda kullanılır; "
+                             "at2'nin tam çözümü zaten [0,1) aralığındadır.")
 
         gc = self.G_c if G_c is None else G_c
         H_onceki = psi_plus if history_H is None else history_H
@@ -2417,29 +2429,33 @@ class PhaseFieldNeuron(nn.Module):
         k2_ell = self.ell ** 2 * self.spectral_ops.k_squared
 
         if mode == "at2":
-            alpha = 1.0 + kaynak                    # α = 1 + 2ℓH/G_c
-            alpha_ort = alpha.mean().detach()
-            payda = alpha_ort + k2_ell
+            if n_iter is not None or relax != 1.0:
+                warnings.warn("PhaseFieldNeuron at2: denklem PCG ile toleransa kadar "
+                              "çözülür, n_iter/relax yok sayıldı (yerine tol, max_iter).",
+                              stacklevel=2)
+            d, self.last_info = self._solve_at2_pcg(kaynak, d_prev, k2_ell,
+                                                    tol, max_iter)
+            if not self.last_info["converged"]:
+                warnings.warn(
+                    f"PhaseFieldNeuron at2: {max_iter} iterasyonda yakınsamadı "
+                    f"(göreli rezidü {self.last_info['residual']:.1e} > "
+                    f"tol {self.last_info['tol']:.0e}).", stacklevel=2)
+            d = d.clamp(0.0, 1.0)   # spektral ayrıklaştırmanın küçük taşmalarına karşı
         else:
-            alpha = None
+            n_iter = 8 if n_iter is None else n_iter
             payda = 1.0 + k2_ell
+            d = d_prev.clone()
+            for _ in range(n_iter):
+                d_cozum = safe_ifft2(safe_fft2(kaynak) / payda).real
 
-        d = d_prev.clone()
-        for _ in range(n_iter):
-            if mode == "at2":
-                # Sabit-nokta: uzayda değişen kısım sağ tarafa taşınır
-                rhs = kaynak + (alpha_ort - alpha) * d
-            else:
-                rhs = kaynak
-            d_cozum = safe_ifft2(safe_fft2(rhs) / payda).real
+                if soft_clamp:
+                    # Sigmoid tabanlı yumuşak kısıt: gradyan her yerde akar
+                    d_cozum = torch.sigmoid(10.0 * (d_cozum - 0.5)) * 0.98 + 0.01
+                else:
+                    d_cozum = d_cozum.clamp(0.0, 1.0)
 
-            if soft_clamp:
-                # Sigmoid tabanlı yumuşak kısıt: gradyan her yerde akar
-                d_cozum = torch.sigmoid(10.0 * (d_cozum - 0.5)) * 0.98 + 0.01
-            else:
-                d_cozum = d_cozum.clamp(0.0, 1.0)
-
-            d = relax * d_cozum + (1.0 - relax) * d
+                d = relax * d_cozum + (1.0 - relax) * d
+            self.last_info = {"mode": "linear", "iterations": n_iter}
 
         # Geri dönüşsüzlük: hasar azalamaz
         d = torch.max(d, d_prev)
@@ -2455,8 +2471,13 @@ class PhaseFieldNeuron(nn.Module):
             print(f"{sep}\n{head}\n{sep}")
             print(f"    Karakteristik uzunluk ℓ = {self.ell:.4g} m, "
                   f"G_c = {gc_val:.6g} J/m²")
-            print(f"    Form: {'tam AT2' if mode == 'at2' else 'lineerleştirilmiş'}"
-                  f"   |   {n_iter} sabit-nokta yinelemesi")
+            if mode == "at2":
+                info = self.last_info
+                print(f"    Form: tam AT2   |   PCG {info['iterations']} iterasyon, "
+                      f"göreli rezidü {info['residual']:.1e} "
+                      f"({'yakınsadı' if info['converged'] else 'YAKINSAMADI'})")
+            else:
+                print(f"    Form: lineerleştirilmiş   |   {n_iter} yineleme")
             print(f"    Sürücü enerji: max ψ⁺ = {psi_plus.max().item():.6g} J/m³")
             print(f"    Tarihçe:       max H  = {H.max().item():.6g} J/m³")
             print(f"    Hasar: max d = {d.max().item():.6f}, "
@@ -2466,6 +2487,77 @@ class PhaseFieldNeuron(nn.Module):
             print(sep)
 
         return d, H
+
+    def _solve_at2_pcg(self, s: torch.Tensor, d0: torch.Tensor,
+                       k2_ell: torch.Tensor, tol: Optional[float],
+                       max_iter: int) -> Tuple[torch.Tensor, Dict]:
+        r"""
+        (1+s)·d − ℓ²∇²d = s denklemini önkoşullu eşlenik gradyanla çöz.
+
+        A = diag(1+s) + ℓ²K simetrik pozitif tanımlıdır (K, −∇²'nin spektral
+        hâli; öz değerleri k² ≥ 0). Önkoşul M = c + ℓ²K FFT'de tam tersinir,
+        c = min(1+s). Yüksek enerjili bölge yerel olduğundan A'nın M'den farkı
+        az sayıda aykırı öz değerde toplanır ve PCG bunları birkaç adımda
+        söndürür (ölçüm: α kontrastı 10–17 olan alanlarda 14–23 iterasyon).
+
+        Eski çözücü α'yı ortalamasıyla bölüp sabit-nokta yinelemesi yapıyordu;
+        α'nın tepesi ortalamanın iki katını aşınca büzülmüyordu (denetim
+        2026-10-27, B3).
+
+        Batch boyutları korunur; iç çarpım ve rezidü örnek başınadır, durma
+        ölçütü en kötü örneğe göre işler.
+        """
+        if tol is None:
+            tol = 1e-10 if s.dtype == torch.float64 else 1e-5
+
+        alpha = 1.0 + s
+        eksen = (-2, -1)
+        c = alpha.amin(dim=eksen, keepdim=True)
+
+        def A(v):
+            return alpha * v + safe_ifft2(k2_ell * safe_fft2(v)).real
+
+        def M_ters(v):
+            return safe_ifft2(safe_fft2(v) / (c + k2_ell)).real
+
+        def ic(a, b):
+            return (a * b).sum(dim=eksen, keepdim=True)
+
+        def guvenli_bol(pay, payda):
+            # Yakınsamış (r = 0) örnekte 0/0 yerine 0 adım
+            return pay / torch.where(payda != 0, payda, torch.ones_like(payda))
+
+        norm_s = ic(s, s).sqrt()
+        olcek = torch.where(norm_s > 0, norm_s, torch.ones_like(norm_s))
+        # Kaynak sıfırsa çözüm sıfırdır; değilse önceki hasardan başla (sıcak başlangıç)
+        d = torch.where(norm_s > 0, d0.to(s.dtype), torch.zeros_like(s))
+
+        r = s - A(d)
+        rezidu = (ic(r, r).sqrt() / olcek).max().item()
+        z = M_ters(r)
+        p = z
+        rz = ic(r, z)
+        k = 0
+        while rezidu > tol and k < max_iter:
+            Ap = A(p)
+            adim = guvenli_bol(rz, ic(p, Ap))
+            d = d + adim * p
+            r = r - adim * Ap
+            k += 1
+            rezidu = (ic(r, r).sqrt() / olcek).max().item()
+            if rezidu <= tol:
+                break
+            z = M_ters(r)
+            rz_yeni = ic(r, z)
+            p = z + guvenli_bol(rz_yeni, rz) * p
+            rz = rz_yeni
+
+        # Özyinelemeli rezidü yuvarlamayla gerçeğinden kopabilir: sonucu gerçek rezidüyle raporla
+        r_gercek = s - A(d)
+        rezidu = (ic(r_gercek, r_gercek).sqrt() / olcek).max().item()
+        bilgi = {"mode": "at2", "iterations": k, "residual": rezidu,
+                 "tol": tol, "converged": rezidu <= tol}
+        return d, bilgi
 
     def forward(self, psi_plus, d_prev, **kwargs):
         """nn.Module arayüzü — solve_damage() sarmalayıcısı."""
