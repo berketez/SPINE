@@ -2123,7 +2123,9 @@ class ThermalNeuron(nn.Module):
         best = self.critical_mode_scan(max_mode, max_mode,
                                        loading=loading, direction=direction,
                                        mindlin=mindlin)
-        SF = (best['N_cr'] / abs(N_T)) if abs(N_T) > 0 else float('inf')
+        # Burkulmayı yalnız bası (N_T < 0, ısınma) sürer. Soğuyan kısıtlı
+        # plaka çekmeye girer; |N_T| kullanmak orada sahte "burkuldu" veriyordu.
+        SF = (best['N_cr'] / -N_T) if N_T < 0 else float('inf')
 
         out = {
             'eps_T': eps_T,
@@ -2181,9 +2183,12 @@ class ThermalNeuron(nn.Module):
 
         print("[5] HÜKÜM")
         sf = out['SF_thermal']
-        durum = ("BURKULDU" if sf < 1.0 else
-                 "SINIRDA" if sf < 1.5 else "GÜVENLİ")
-        print(f"    SF = N_cr/|N_T| = {sf:.4f}   → {durum}")
+        if out['N_T'] >= 0:
+            print("    N_T ≥ 0 (çekme ya da sıfır): termal burkulma oluşmaz → SF = ∞")
+        else:
+            durum = ("BURKULDU" if sf < 1.0 else
+                     "SINIRDA" if sf < 1.5 else "GÜVENLİ")
+            print(f"    SF = N_cr/|N_T| = {sf:.4f}   → {durum}")
         print(f"    ΔT_cr = {out['delta_T_cr']:.6g} K"
               f"   (mevcut ΔT = {delta_T:.4g} K)")
         print(sep)

@@ -189,6 +189,25 @@ def test_termal_sifir_dt_sonsuz_guvenlik():
     assert math.isinf(r["SF_thermal"])
 
 
+def test_termal_sogumada_burkulma_yok(capsys):
+    """Soğuyan kısıtlı plaka çekmeye girer (N_T > 0); çekmede burkulma olmaz.
+
+    Eski kod SF = N_cr/|N_T| ile işareti atıyordu: ΔT = −50 K'de SF = 0,21 ve
+    "BURKULDU" hükmü (denetim 2026-10-27, P5). Örnek 2 betiği bunu kendi
+    içinde `if delta_T > 0` diye yamıyordu; düzeltme nöronun kendisinde.
+    """
+    _, tn = _termal_kurulum()
+    for dT in (-5.0, -50.0, -500.0):
+        r = tn(dT, max_mode=2)
+        assert r["N_T"] > 0, "soğuyan kısıtlı plakada çekme (pozitif) olmalı"
+        assert math.isinf(r["SF_thermal"]), dT
+    assert math.isfinite(tn(50.0, max_mode=2)["SF_thermal"])
+
+    tn(-50.0, max_mode=2, explain=True)
+    cikti = capsys.readouterr().out
+    assert "BURKULDU" not in cikti and "oluşmaz" in cikti
+
+
 # =============================================================================
 # 4) StaticNeuron.solve_navier — analitik türev ve P-Δ
 # =============================================================================
