@@ -3556,23 +3556,25 @@ class SolidNeuron3D(nn.Module):
     
     def principal_stresses(self, stress: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Asal gerilmeler (yaklaşık - köşe noktalarında).
-        
-        3x3 tensörün özdeğerleri.
+        Asal gerilmeler σ1 ≥ σ2 ≥ σ3: simetrik 3×3 gerilme tensörünün
+        her noktadaki özdeğerleri.
+
+        Eski sürüm yalnız köşegen elemanları sıralıyordu; kaymayı yok saydığı
+        için saf kaymada üç asal gerilmenin üçünü de 0 veriyordu, doğrusu ±τ
+        ve 0 (denetim 2026-10-27, P10).
         """
-        # Her noktada stress tensor oluştur ve özdeğer hesapla
-        # Bu pahalı işlem, basitleştirilmiş versiyon kullanıyoruz
-        
-        s_xx = stress['sigma_xx']
-        s_yy = stress['sigma_yy']
-        s_zz = stress['sigma_zz']
-        
-        # Basitleştirilmiş: sadece köşegen elemanları kullan
-        sigma_1 = torch.maximum(torch.maximum(s_xx, s_yy), s_zz)
-        sigma_3 = torch.minimum(torch.minimum(s_xx, s_yy), s_zz)
-        sigma_2 = s_xx + s_yy + s_zz - sigma_1 - sigma_3
-        
-        return sigma_1, sigma_2, sigma_3
+        sxx, syy, szz, sxy, sxz, syz = torch.broadcast_tensors(
+            stress['sigma_xx'], stress['sigma_yy'], stress['sigma_zz'],
+            stress['sigma_xy'], stress['sigma_xz'], stress['sigma_yz'])
+        T = torch.stack([torch.stack([sxx, sxy, sxz], dim=-1),
+                         torch.stack([sxy, syy, syz], dim=-1),
+                         torch.stack([sxz, syz, szz], dim=-1)], dim=-2)
+        try:
+            ozdeger = torch.linalg.eigvalsh(T)                  # artan sırada
+        except (RuntimeError, NotImplementedError):             # MPS'te olmayabilir
+            ozdeger = torch.linalg.eigvalsh(T.cpu()).to(T.device)
+
+        return ozdeger[..., 2], ozdeger[..., 1], ozdeger[..., 0]
     
     def strain_energy_density(self, strain: Dict[str, torch.Tensor], 
                                stress: Dict[str, torch.Tensor]) -> torch.Tensor:

@@ -51,6 +51,48 @@ def test_spectral_ops_3d_periodic():
     print(f"[3D Spektral] ∇² hata {rel:.1e}, div∘grad tutarlılık {rel2:.1e} — OK")
 
 
+def test_solid_3d_asal_gerilmeler_tam_tensorden():
+    """Asal gerilmeler, kayma dahil 3×3 gerilme tensörünün özdeğerleridir.
+
+    Eski kod yalnız köşegeni sıralıyordu: saf kaymada (τ = 100 MPa) üç asal
+    gerilmenin üçü de 0 çıkıyordu; doğrusu +τ, 0, −τ (denetim 2026-10-27, P10).
+    """
+    import numpy as np
+
+    solid = SolidNeuron3D(resolution=8, Lx=1, Ly=1, Lz=1, E=E_STEEL, nu=NU_STEEL)
+    adlar = ("sigma_xx", "sigma_yy", "sigma_zz", "sigma_xy", "sigma_xz", "sigma_yz")
+
+    # Saf kayma: elle bilinen sonuç
+    sifir = torch.zeros(3, dtype=torch.float64)
+    tau = torch.full((3,), 100e6, dtype=torch.float64)
+    kayma = {k: sifir for k in adlar}
+    kayma["sigma_xy"] = tau
+    s1, s2, s3 = solid.principal_stresses(kayma)
+    assert torch.allclose(s1, tau) and torch.allclose(s2, sifir, atol=1e-6) \
+        and torch.allclose(s3, -tau)
+
+    # Rastgele simetrik tensörler: numpy'nin özdeğer çözücüsü bağımsız referans
+    g = torch.Generator().manual_seed(0)
+    alan = {k: 1e8 * torch.randn(4, 5, 6, generator=g, dtype=torch.float64) for k in adlar}
+    s1, s2, s3 = solid.principal_stresses(alan)
+    T = np.empty((4, 5, 6, 3, 3))
+    T[..., 0, 0], T[..., 1, 1], T[..., 2, 2] = (alan[k].numpy() for k in adlar[:3])
+    T[..., 0, 1] = T[..., 1, 0] = alan["sigma_xy"].numpy()
+    T[..., 0, 2] = T[..., 2, 0] = alan["sigma_xz"].numpy()
+    T[..., 1, 2] = T[..., 2, 1] = alan["sigma_yz"].numpy()
+    ref = np.linalg.eigvalsh(T)                       # artan sırada
+    for bizim, i in ((s1, 2), (s2, 1), (s3, 0)):
+        assert bizim.shape == (4, 5, 6)
+        assert np.allclose(bizim.numpy(), ref[..., i], rtol=1e-12, atol=1e-4)
+
+    # Tek eksenli hâlde iki özdeğer çakışır; gradyan yine sonlu olmalı
+    tek = {k: torch.zeros(2, dtype=torch.float64) for k in adlar}
+    tek["sigma_xx"] = torch.full((2,), 50e6, dtype=torch.float64, requires_grad=True)
+    s1, _, _ = solid.principal_stresses(tek)
+    s1.sum().backward()
+    assert torch.isfinite(tek["sigma_xx"].grad).all()
+
+
 def test_solid_3d_hooke():
     """3D Hooke yasası: Lamé sabitleri, tek eksenli şekil değiştirme durumu
     (σ_xx = (λ+2μ)ε, σ_yy = σ_zz = λε) ve saf kaymada von Mises = √3·τ."""
