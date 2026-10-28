@@ -679,7 +679,7 @@ class GeometryProcessor:
     # Yardımcı Metodlar
     # -----------------------------------------------------------------
 
-    def _extract_cells(self, msh: meshio.Mesh, dim: int) -> Tuple[np.ndarray, str]:
+    def _extract_cells(self, msh: "meshio.Mesh", dim: int) -> Tuple[np.ndarray, str]:
         """meshio mesh'inden hücreleri çıkar."""
         priority_2d = ["triangle", "triangle6", "quad", "quad8"]
         priority_3d = ["tetra", "tetra10", "hexahedron", "hexahedron20"]

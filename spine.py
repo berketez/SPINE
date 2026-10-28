@@ -37,6 +37,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.fft import fft2, ifft2, fftfreq
+import importlib.util
 import math
 import os
 import warnings
@@ -204,15 +205,17 @@ try:
     GEOMETRY_AVAILABLE = True
 except ImportError:
     GEOMETRY_AVAILABLE = False
+except Exception as _hata:
+    # Opsiyonel modülün kendi hatası `import spine`'ı düşürmesin, ama sessiz de kalmasın.
+    warnings.warn(f"spine_geometry yüklenemedi ({type(_hata).__name__}: {_hata}); "
+                  f"karmaşık geometri kapalı.")
+    GEOMETRY_AVAILABLE = False
 
-try:
-    from spine_deformation import (
-        DeformationNet, DeformedSpectralOps2D, GeometryEncoder,
-        ComplexGeometrySolver, MeshToGridLayer, GridToMeshLayer
-    )
-    DEFORMATION_AVAILABLE = True
-except ImportError:
-    DEFORMATION_AVAILABLE = False
+# spine_deformation burada import EDİLMEZ: modül kendisi spine'dan import ettiği için
+# döngüsel import bayrağı her import sırasında False yapıyordu. Bayrak yalnız modülün
+# varlığını söyler; kullanım: `from spine_deformation import ComplexGeometrySolver`.
+# Deneysel: eğitilmemiş DeformationNet ızgarayı katlayabilir (denetim 2026-10-27, M6).
+DEFORMATION_AVAILABLE = importlib.util.find_spec("spine_deformation") is not None
 
 
 # =============================================================================
