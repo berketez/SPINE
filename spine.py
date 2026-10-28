@@ -563,6 +563,29 @@ def plate_critical_load(D: float, Lx: float, Ly: float,
     return N_cr, N_cr_kirchhoff
 
 
+def _en_dusuk_mod(yuk: Callable[[int, int], float], Lx: float, Ly: float,
+                  sinir: int = 4096) -> Tuple[float, int, int]:
+    r"""
+    yuk(m, n)'yi en küçük yapan burkulma modunu bul: (N_cr, m, n).
+
+    Burkulma en düşük yükü veren modda başlar; (1,1) yalnız kareye yakın
+    plakada kritiktir. Tek eksenli bası için k = (m/r + r/m)² en küçük
+    m ≈ r = Lx/Ly'dedir, bu yüzden pencere en-boy oranından başlar. En küçük
+    değer pencerenin kenarına düşerse pencere büyütülür; sonuç pencere
+    seçimine bağlı kalmaz.
+    """
+    max_m = math.ceil(Lx / Ly) + 2
+    max_n = math.ceil(Ly / Lx) + 2
+    while True:
+        N_cr, m, n = min((yuk(m, n), m, n)
+                         for m in range(1, max_m + 1) for n in range(1, max_n + 1))
+        if m < max_m and n < max_n:
+            return N_cr, m, n
+        if max(max_m, max_n) > sinir:
+            raise RuntimeError(f"Kritik mod {sinir} yarım dalga içinde bulunamadı.")
+        max_m, max_n = 2 * max_m, 2 * max_n
+
+
 def kirsch_hole_stress(sigma_0, X: torch.Tensor, Y: torch.Tensor,
                        a_hole: float,
                        cx: float = 0.0, cy: float = 0.0,
@@ -927,6 +950,23 @@ class BucklingNeuron(nn.Module):
             print(sep)
 
         return modes
+
+    def critical_mode(self, loading: str = "uniaxial", direction: str = "x",
+                      mindlin: bool = False) -> Dict:
+        """
+        Burkulmanın başladığı mod: en düşük N_cr'yi veren (m, n).
+
+        `find_critical_modes`'tan farkı, tarama penceresini kendisi seçmesidir
+        (bkz. `_en_dusuk_mod`); uzun plakada kritik mod pencere dışında kalmaz.
+
+        Returns:
+            {'m':…, 'n':…, 'N_cr':…}
+        """
+        N_cr, m, n = _en_dusuk_mod(
+            lambda m, n: self.analytical_critical_load(
+                m, n, loading=loading, direction=direction, mindlin=mindlin),
+            self.Lx, self.Ly)
+        return {'m': m, 'n': n, 'N_cr': N_cr}
 
     def extra_repr(self) -> str:
         return f"Lx={self.Lx}, Ly={self.Ly}, D={self.D:.2e}"
@@ -4277,9 +4317,20 @@ class SPINE(nn.Module):
         # Sine basis (simply supported için)
         self.sine_basis = SineBasis(resolution, Lx, Ly)
 
-    def get_critical_load(self, m: int = 1, n: int = 1) -> float:
-        """Analitik kritik yük."""
-        return self.buckling.analytical_critical_load(m, n)
+    def get_critical_load(self, m: Optional[int] = None,
+                          n: Optional[int] = None) -> float:
+        """
+        Analitik kritik yük [N/m] (tek eksenli x basısı, basit mesnetli plaka).
+
+        m ve n verilmezse burkulmanın başladığı mod taranır ve en düşük yük
+        döner; verilirse o modun yükü döner (eksik olan 1 alınır). Eski
+        varsayılan (1,1) idi: a/b=2 plakada 1,56 kat güvensiz sonuç veriyordu
+        (denetim 2026-10-27, M2).
+        """
+        if m is None and n is None:
+            return self.buckling.critical_mode()['N_cr']
+        return self.buckling.analytical_critical_load(
+            1 if m is None else m, 1 if n is None else n)
 
     def get_mode_shape(self, m: int = 1, n: int = 1) -> torch.Tensor:
         """Burkulma mod şekli."""
@@ -4440,24 +4491,30 @@ class SPINE(nn.Module):
         
         return model
     
-    def get_critical_load_orthotropic(self, m: int = 1, n: int = 1) -> float:
+    def get_critical_load_orthotropic(self, m: Optional[int] = None,
+                                      n: Optional[int] = None) -> float:
         """
         Ortotropik/laminat için kritik burkulma yükü.
-        
+
         CLT formülü kullanır (SPINE.from_laminate ile oluşturulmuşsa).
+        m ve n verilmezse en düşük yükü veren mod taranır (bkz.
+        `get_critical_load`).
         """
         if hasattr(self, '_D_matrix'):
             D = self._D_matrix
             D11, D12, D22, D66 = D[0,0], D[0,1], D[1,1], D[2,2]
-            
+
             a, b = self.Lx, self.Ly
-            
-            term1 = D11 * (m**4) / (a**4)
-            term2 = 2 * (D12 + 2*D66) * (m**2 * n**2) / (a**2 * b**2)
-            term3 = D22 * (n**4) / (b**4)
-            
-            N_cr = (math.pi**2) * (term1 + term2 + term3) / (m**2 / a**2)
-            return N_cr
+
+            def yuk(m, n):
+                term1 = D11 * (m**4) / (a**4)
+                term2 = 2 * (D12 + 2*D66) * (m**2 * n**2) / (a**2 * b**2)
+                term3 = D22 * (n**4) / (b**4)
+                return (math.pi**2) * (term1 + term2 + term3) / (m**2 / a**2)
+
+            if m is None and n is None:
+                return _en_dusuk_mod(yuk, a, b)[0]
+            return yuk(1 if m is None else m, 1 if n is None else n)
         else:
             return self.get_critical_load(m, n)
     
@@ -4500,7 +4557,7 @@ def quick_analysis(material_name: str, h: float, Lx: float, Ly: float,
         material_name: Malzeme adı
         h: Kalınlık (m)
         Lx, Ly: Boyutlar (m)
-        analysis_type: "buckling" veya "static"
+        analysis_type: yalnız "buckling" (diğerleri NotImplementedError)
     
     Returns:
         Dict: Analiz sonuçları
@@ -4515,9 +4572,15 @@ def quick_analysis(material_name: str, h: float, Lx: float, Ly: float,
     }
     
     if analysis_type == "buckling":
-        result['N_cr'] = model.get_critical_load(m=1, n=1)
-        result['modes'] = model.buckling.find_critical_modes(max_m=3, max_n=3)[:5]
-    
+        kritik = model.buckling.critical_mode()
+        result['N_cr'] = kritik['N_cr']
+        result['critical_mode'] = (kritik['m'], kritik['n'])
+        result['modes'] = model.buckling.find_critical_modes(
+            max_m=kritik['m'] + 2, max_n=kritik['n'] + 2)[:5]
+    else:
+        raise NotImplementedError(
+            f"quick_analysis: '{analysis_type}' henüz yok; yalnız 'buckling'.")
+
     return result
 
 

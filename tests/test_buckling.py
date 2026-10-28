@@ -19,9 +19,10 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
 import torch
 
-from spine import SPINE, MaterialProperties, SpectralOps2DStruct
+from spine import SPINE, MaterialProperties, SpectralOps2DStruct, quick_analysis
 
 
 def _analytic_navier(D: float, Lx: float, Ly: float, m: int, n: int) -> float:
@@ -119,6 +120,65 @@ def test_multi_material_pipeline():
         assert abs(state.max_displacement().item() - 1.0) < 0.01, \
             f"{name}: normalize mod şekli max ~1 olmalı"
     print(f"[Malzeme] {len(materials)} malzemede D + N_cr + forward tutarlı — OK")
+
+
+# --- Varsayılan kritik yük = en düşük mod (denetim 2026-10-27, M2) -----------
+# get_critical_load() argümansız (1,1) modunun yükünü döndürüyordu. a/b=2
+# plakada burkulma (2,1) modunda başlar; (1,1) yükü 1,5625 kat büyük, yani
+# güvensiz. README'nin malzeme örneği tam bu durumdaydı.
+
+def _el_kitabi_k(r: float) -> float:
+    """Basit mesnetli plaka, tek eksenli bası: k = min_m (m/r + r/m)², r = a/b.
+
+    Timoshenko & Gere'nin burkulma katsayısı eğrisi; tam sayı r'de k = 4.
+    """
+    return min((m / r + r / m) ** 2 for m in range(1, 400))
+
+
+@pytest.mark.parametrize("r, k_bilinen", [
+    (0.5, 6.25), (1.0, 4.0), (math.sqrt(2.0), 4.5), (1.5, None),
+    (2.0, 4.0), (3.3, None), (40.0, 4.0),
+])
+def test_varsayilan_kritik_yuk_en_dusuk_mod(r, k_bilinen):
+    mat = MaterialProperties(E=200e9, nu=0.3, h=0.005)
+    b = 0.5
+    model = SPINE(resolution=32, Lx=r * b, Ly=b, material=mat)
+    k = model.get_critical_load() * b ** 2 / (math.pi ** 2 * mat.D)
+    k_ref = _el_kitabi_k(r) if k_bilinen is None else k_bilinen
+    assert abs(k - k_ref) / k_ref < 1e-9, f"a/b={r}: k={k:.6f}, el kitabı {k_ref:.6f}"
+
+
+def test_acik_mod_cagrisi_anlamini_korur():
+    """README malzeme örneği: argümansız çağrı (2,1), açık (1,1) çağrısı (1,1)."""
+    model = SPINE.from_material("aluminum_7075_T6", h=0.003, Lx=0.8, Ly=0.4)
+    D = model.material.D
+    kritik = model.get_critical_load()
+    assert abs(kritik - 4 * math.pi ** 2 * D / 0.4 ** 2) / kritik < 1e-9
+    assert abs(model.get_critical_load(m=1, n=1) / kritik - 1.5625) < 1e-9
+
+
+def test_quick_analysis_N_cr_kritik_moddan():
+    sonuc = quick_analysis("steel_304", h=0.005, Lx=1.0, Ly=0.5)
+    assert sonuc["N_cr"] == sonuc["modes"][0]["N_cr"]
+    assert sonuc["critical_mode"] == (2, 1)
+
+
+def test_ortotropik_varsayilan_kritik_yuk_en_dusuk_mod():
+    """Özel ortotropik [0/90]s plakada argümansız çağrı mod taramasının minimumu."""
+    from materials import CompositeLaminate, Ply
+    katmanlar = [Ply(angle=a, thickness=0.125e-3, material="carbon_epoxy_T300")
+                 for a in (0, 90, 90, 0)]
+    laminat = CompositeLaminate(katmanlar)
+    a, b = 2.0, 0.5
+    model = SPINE.from_laminate(laminat, Lx=a, Ly=b)
+    _, _, D = laminat.get_ABD_matrices()
+    D11, D12, D22, D66 = D[0, 0], D[0, 1], D[1, 1], D[2, 2]
+    ref, m_ref, _ = min((math.pi ** 2 * (D11 * m ** 4 / a ** 4
+                                         + 2 * (D12 + 2 * D66) * m ** 2 * n ** 2 / (a ** 2 * b ** 2)
+                                         + D22 * n ** 4 / b ** 4) / (m ** 2 / a ** 2), m, n)
+                        for m in range(1, 40) for n in range(1, 10))
+    assert m_ref >= 2, "test anlamsız: kritik mod (1,1) olmamalı"
+    assert abs(model.get_critical_load_orthotropic() - ref) / ref < 1e-12
 
 
 if __name__ == "__main__":
