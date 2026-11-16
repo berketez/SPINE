@@ -124,17 +124,24 @@ print(results)  # ['carbon_epoxy_T300', 'carbon_epoxy_IM7', ...]
 from materials import CompositeLaminate, Ply
 from spine import SPINE
 
+# Symmetric quasi-isotropic layup [0/45/-45/90]s (B = 0)
 laminate = CompositeLaminate([
-    Ply(angle=0,   thickness=0.125e-3, material="carbon_epoxy_T300"),
-    Ply(angle=45,  thickness=0.125e-3, material="carbon_epoxy_T300"),
-    Ply(angle=-45, thickness=0.125e-3, material="carbon_epoxy_T300"),
-    Ply(angle=90,  thickness=0.125e-3, material="carbon_epoxy_T300"),
+    Ply(angle=a, thickness=0.125e-3, material="carbon_epoxy_T300")
+    for a in (0, 45, -45, 90, 90, -45, 45, 0)
 ])
 
 A, B, D = laminate.get_ABD_matrices()
 model = SPINE.from_laminate(laminate, Lx=1.0, Ly=0.5)
-N_cr = model.get_critical_load_orthotropic()
+N_cr = model.get_critical_load()   # buckling, moments and residual use the full D matrix
 ```
+
+Notes on the laminate path:
+- **Bending-twisting coupling (D16, D26 ≠ 0)**, present in any layup with ±45° plies, is not in the
+  closed-form buckling formula, which then overestimates the load. `from_laminate` warns and prints
+  Nemeth's δ and γ; moments and the residual do include D16/D26.
+- **Unsymmetric laminates (B ≠ 0)** are built with the reduced bending stiffness D* = D − B·A⁻¹·B
+  (lower bound); the warning also gives the upper bound obtained by dropping B.
+- `model.stress` (single E/ν) is disabled for laminates: ply stresses are not implemented yet.
 
 ### Complex Geometry (Domain Deformation)
 

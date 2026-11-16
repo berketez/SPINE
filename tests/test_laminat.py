@@ -251,3 +251,89 @@ def test_laminat_tek_E_ile_gerilme_vermez():
         model.stress(kxx, kyy, kxy)
     with pytest.raises(NotImplementedError):
         model.stress.plate_surface_stress(kxx, kyy, kxy, z=2.5e-4)
+
+
+# ---------------------------------------------------------------------------
+# M4 — B ≠ 0 (simetrik olmayan laminat) ve D16/D26 ≠ 0
+# ---------------------------------------------------------------------------
+#
+# B ≠ 0 iken eğilmeye eşlik eden düzlem içi şekil değiştirme serbest
+# bırakılırsa (ΔN = 0) M = D*κ, D* = D − B·A⁻¹·B. Gerçek düzlem içi mesnet
+# bunu ancak kısıtlayabileceği için N_cr(D*) çatallanma yükünün alt sınırıdır;
+# B'yi atan N_cr(D) ise u=v=0 seçimine karşılık gelen üst sınırdır (enerji
+# yöntemi, Ashton 1969 "reduced bending stiffness"). Kod alt sınırı kullanır.
+
+README_LAM = (0, 45, -45, 90)
+
+
+def _coz3(A, b):
+    """3×3 doğrusal sistem (Cramer) — numpy'siz bağımsız çözüm."""
+    def det(M):
+        return (M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1])
+                - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0])
+                + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]))
+    d = det(A)
+    out = []
+    for k in range(3):
+        Mk = [[b[i] if j == k else A[i][j] for j in range(3)] for i in range(3)]
+        out.append(det(Mk) / d)
+    return out
+
+
+def _D_yildiz(A, B, D):
+    # A⁻¹·B sütun sütun, sonra D − B·(A⁻¹B)
+    AinvB_cols = [_coz3(A, [B[i][j] for i in range(3)]) for j in range(3)]
+    AinvB = [[AinvB_cols[j][i] for j in range(3)] for i in range(3)]
+    return [[D[i][j] - sum(B[i][k] * AinvB[k][j] for k in range(3)) for j in range(3)]
+            for i in range(3)]
+
+
+def test_simetrik_olmayan_laminat_D_yildiz_ve_aralik():
+    """README laminatı [0/45/−45/90]: eski 185,64 N/m (m=1, B atılmış)."""
+    A, B, D = _abd(T300, README_LAM, T_KAT)
+    Dy = _D_yildiz(A, B, D)
+    alt, _, _ = _kapali_tarama(Dy, A_PL, B_PL)
+    ust, _, _ = _kapali_tarama(D, A_PL, B_PL)
+    with pytest.warns(UserWarning, match="simetrik olmayan") as kayit:
+        model = SPINE.from_laminate(_laminat(README_LAM), Lx=A_PL, Ly=B_PL)
+    assert abs(model.get_critical_load() - alt) / alt < 1e-9
+    for i in range(3):
+        for j in range(3):
+            assert abs(model.D_matrix[i][j] - Dy[i][j]) <= 1e-9 * Dy[0][0]
+    mesaj = " ".join(str(k.message) for k in kayit)
+    assert f"{alt:.4g}" in mesaj and f"{ust:.4g}" in mesaj
+    assert abs(alt - 45.7319) < 1e-3 and abs(ust - 101.304) < 1e-3
+
+
+def test_bukulme_burulma_bagi_uyarisi():
+    """QI simetrik: δ = D16/(D11³D22)^¼, γ = D26/(D11D22³)^¼ uyarıda yazılır."""
+    _, _, D = _abd(T300, QI_SIM, T_KAT)
+    delta = D[0][2] / (D[0][0] ** 3 * D[1][1]) ** 0.25
+    gamma = D[1][2] / (D[0][0] * D[1][1] ** 3) ** 0.25
+    with pytest.warns(UserWarning, match="bükülme-burulma") as kayit:
+        SPINE.from_laminate(_laminat(QI_SIM), Lx=A_PL, Ly=B_PL)
+    mesaj = " ".join(str(k.message) for k in kayit)
+    assert f"{delta:.3f}" in mesaj and f"{gamma:.3f}" in mesaj
+
+
+def test_ozel_ortotropik_laminat_uyarisiz():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        SPINE.from_laminate(_laminat(CAPRAZ), Lx=A_PL, Ly=B_PL)
+
+
+def test_esdeger_modul_tam_ABD_tersinden():
+    """E_x = 1/(h·[ABD⁻¹]₁₁) (M = 0, laminat eğilmekte serbest). B=0 iken A⁻¹
+    ile aynıdır; README laminatında eski A⁻¹ değeri 69,68 GPa, doğrusu 28,41."""
+    import numpy as np
+    for acilar, beklenen in [(README_LAM, 28.4116), (QI_SIM, None)]:
+        A, B, D = _abd(T300, acilar, T_KAT)
+        h = T_KAT * len(acilar)
+        abd = np.linalg.inv(np.block([[np.array(A), np.array(B)],
+                                      [np.array(B), np.array(D)]]))
+        Ex, Ey = 1 / (h * abd[0, 0]), 1 / (h * abd[1, 1])
+        lam = _laminat(acilar)
+        assert abs(lam.equivalent_Ex() - Ex) / Ex < 1e-9
+        assert abs(lam.equivalent_Ey() - Ey) / Ey < 1e-9
+        if beklenen is not None:
+            assert abs(Ex / 1e9 - beklenen) < 1e-3

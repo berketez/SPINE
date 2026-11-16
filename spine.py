@@ -4630,11 +4630,54 @@ class SPINE(nn.Module):
         plakada 1,42× güvensiz — denetim 2026-10-27, M3). `model.material`
         yalnız ölçektir: E = 12(1−ν²)√(D11·D22)/h³, ν = 0,3. Tek E/ν'lü
         `model.stress` laminatta kapalıdır.
+
+        Simetrik olmayan laminat (B ≠ 0): eğilmeye eşlik eden düzlem içi
+        şekil değiştirme serbest bırakılırsa M = D*·κ, D* = D − B·A⁻¹·B
+        (Ashton'un indirgenmiş eğilme rijitliği). Gerçek düzlem içi mesnet bu
+        şekil değiştirmeyi ancak kısıtlayabileceği için N_cr(D*) alt sınırdır;
+        B'yi atan N_cr(D) üst sınırdır. Model D* ile kurulur (güvenli taraf)
+        ve iki değer uyarıda yazılır. Ayrıca B ≠ 0 laminat düzlem içi yükte
+        baştan eğilir; çatallanma burkulması bu durumda zaten yaklaşıktır
+        (Leissa 1983). Eskiden B sessizce atılıyordu: README laminatında
+        185,64 N/m, aralık 45,73–101,30 N/m (denetim 2026-10-27, M4).
+
+        D16, D26 ≠ 0 (ör. ±45° katmanlı her laminat): kapalı form bükülme-
+        burulma bağlaşımını içermez ve burkulma yükünü fazla tahmin eder;
+        büyüklüğü Nemeth parametreleri δ = D16/(D11³D22)^¼,
+        γ = D26/(D11·D22³)^¼ ile uyarıda yazılır.
         """
         if not MATERIALS_AVAILABLE:
             raise ImportError("materials.py bulunamadı.")
 
-        A, B, D_matrix = laminate.get_ABD_matrices()
+        import numpy as np
+
+        A, B, D_full = laminate.get_ABD_matrices()
+        BAB = B @ np.linalg.solve(A, B)
+        coupled = np.abs(BAB).max() > 1e-10 * np.abs(D_full).max()
+        D_matrix = D_full - BAB if coupled else D_full
+
+        if coupled:
+            def _scan(Dm):
+                return _en_dusuk_mod(
+                    lambda m, n: plate_critical_load(Dm, Lx, Ly, m=m, n=n)[0], Lx, Ly)[0]
+            warnings.warn(
+                f"{laminate.stacking_sequence()} simetrik olmayan laminat "
+                f"(max|B| = {np.abs(B).max():.4g} N): eğilme rijitliği "
+                f"D* = D − B·A⁻¹·B ile kuruldu (düzlem içi serbest, güvenli taraf). "
+                f"Tek eksenli x basısında N_cr(D*) = {_scan(D_matrix):.4g} N/m alt sınır, "
+                f"B'yi atan N_cr(D) = {_scan(D_full):.4g} N/m üst sınır; gerçek değer "
+                f"düzlem içi mesnet koşuluna bağlı. B ≠ 0 laminat düzlem içi yükte "
+                f"baştan eğilir, çatallanma burkulması yaklaşıktır.")
+
+        D11, D22 = D_matrix[0, 0], D_matrix[1, 1]
+        delta = D_matrix[0, 2] / (D11 ** 3 * D22) ** 0.25
+        gamma = D_matrix[1, 2] / (D11 * D22 ** 3) ** 0.25
+        if max(abs(delta), abs(gamma)) > 1e-6:
+            warnings.warn(
+                f"{laminate.stacking_sequence()} laminatında bükülme-burulma "
+                f"bağlaşımı var (D16, D26 ≠ 0; δ = {delta:.3f}, γ = {gamma:.3f}): "
+                f"kapalı form burkulma yükü bunu içermez ve yükü fazla (güvensiz "
+                f"yönde) tahmin eder. Momentler ve rezidü D16/D26'yı içerir.")
 
         # Ölçek malzemesi (Rayleigh oranı ve repr için; fizik D matrisinden)
         h = laminate.total_thickness

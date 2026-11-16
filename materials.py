@@ -415,17 +415,24 @@ class CompositeLaminate:
         """
         return math.sqrt(self.D[0, 0] * self.D[1, 1])
     
+    def _membrane_compliance(self) -> np.ndarray:
+        """[ABD]⁻¹'in sol üst 3×3 bloğu: M = 0 iken ε⁰ = a·N.
+
+        Laminat eğilmekte serbest (çekme numunesindeki gibi) kabul edilir.
+        B = 0 ise A⁻¹'e eşittir; B ≠ 0 iken A⁻¹ kullanmak eğriliği sıfıra
+        kilitler ve modülü fazla verir (README laminatında 69,68 GPa yerine
+        28,41 GPa — denetim 2026-10-27, M4).
+        """
+        abd = np.block([[self.A, self.B], [self.B, self.D]])
+        return np.linalg.inv(abd)[:3, :3]
+
     def equivalent_Ex(self) -> float:
-        """Eşdeğer membran modülü (x yönü)."""
-        h = self.total_thickness
-        a = np.linalg.inv(self.A)
-        return 1 / (h * a[0, 0])
-    
+        """Eşdeğer membran modülü (x yönü): 1/(h·a11), a = [ABD]⁻¹ (M = 0)."""
+        return 1 / (self.total_thickness * self._membrane_compliance()[0, 0])
+
     def equivalent_Ey(self) -> float:
-        """Eşdeğer membran modülü (y yönü)."""
-        h = self.total_thickness
-        a = np.linalg.inv(self.A)
-        return 1 / (h * a[1, 1])
+        """Eşdeğer membran modülü (y yönü): 1/(h·a22), a = [ABD]⁻¹ (M = 0)."""
+        return 1 / (self.total_thickness * self._membrane_compliance()[1, 1])
     
     def buckling_load_uniaxial(self, Lx: float, Ly: float, m: int = 1, n: int = 1) -> float:
         """
