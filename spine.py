@@ -257,7 +257,8 @@ class PlateState:
     """
     2D Plaka durumu.
 
-    Tensör boyutları: [B, Ny, Nx] (Batch, Y, X)
+    Tensör boyutları: [B, Nx, Ny] (Batch, X, Y) — ilk uzaysal eksen x
+    (meshgrid(..., indexing='ij')); belgeler eskiden [B, Ny, Nx] diyordu (Ç12/P11).
 
     Attributes:
         w: Düşey deplasman (çökme)
@@ -267,12 +268,12 @@ class PlateState:
         M_yy: y yönünde eğilme momenti
         M_xy: Burulma momenti
     """
-    w: torch.Tensor           # Deplasman [B, Ny, Nx]
-    theta_x: torch.Tensor     # ∂w/∂x [B, Ny, Nx]
-    theta_y: torch.Tensor     # ∂w/∂y [B, Ny, Nx]
-    M_xx: torch.Tensor        # Moment-xx [B, Ny, Nx]
-    M_yy: torch.Tensor        # Moment-yy [B, Ny, Nx]
-    M_xy: torch.Tensor        # Moment-xy [B, Ny, Nx]
+    w: torch.Tensor           # Deplasman [B, Nx, Ny]
+    theta_x: torch.Tensor     # ∂w/∂x [B, Nx, Ny]
+    theta_y: torch.Tensor     # ∂w/∂y [B, Nx, Ny]
+    M_xx: torch.Tensor        # Moment-xx [B, Nx, Ny]
+    M_yy: torch.Tensor        # Moment-yy [B, Nx, Ny]
+    M_xy: torch.Tensor        # Moment-xy [B, Nx, Ny]
 
     def max_displacement(self) -> torch.Tensor:
         """Maksimum deplasman"""
@@ -749,10 +750,10 @@ class BiharmonicNeuron(nn.Module):
         ∇⁴w hesapla.
 
         Args:
-            w: Deplasman alanı [B, Ny, Nx]
+            w: Deplasman alanı [B, Nx, Ny]
 
         Returns:
-            ∇⁴w: Biharmonik [B, Ny, Nx]
+            ∇⁴w: Biharmonik [B, Nx, Ny]
         """
         biharm = self.spectral_ops.biharmonic(w)
         return self.rigidity_modulator * biharm
@@ -972,11 +973,11 @@ class BucklingNeuron(nn.Module):
         D11 kx⁴ + 4D16 kx³ky + 2(D12+2D66) kx²ky² + 4D26 kx ky³ + D22 ky⁴.
 
         Args:
-            w: Deplasman alanı [B, Ny, Nx]
+            w: Deplasman alanı [B, Nx, Ny]
             Nx: Eksenel yük (opsiyonel, None ise Rayleigh'den tahmin)
 
         Returns:
-            residual: PDE rezidüeli [B, Ny, Nx]
+            residual: PDE rezidüeli [B, Nx, Ny]
         """
         if self.D_matrix is not None:
             Dm = self.D_matrix
@@ -1317,6 +1318,11 @@ class StrainNeuron(nn.Module):
     κ_xx = -∂²w/∂x² (eğrilik)
     κ_yy = -∂²w/∂y²
     κ_xy = -∂²w/∂x∂y
+
+    Konvansiyon: κ_xy burada TENSÖR eğriliğidir. ShellNeuron3D ve CLT
+    (materials.py) MÜHENDİSLİK burulma eğriliği kullanır: κ_xy,müh = 2·κ_xy =
+    -2∂²w/∂x∂y. İki yol kendi moment formülüyle aynı M_xy'yi verir
+    (tests/test_konvansiyon.py).
     """
 
     def __init__(self, resolution: int, Lx: float, Ly: float,
@@ -3887,7 +3893,7 @@ class ShellNeuron3D(nn.Module):
         
         κx = -∂²w/∂x²
         κy = -∂²w/∂y²
-        κxy = -2∂²w/∂x∂y
+        κxy = -2∂²w/∂x∂y   (MÜHENDİSLİK burulma eğriliği; StrainNeuron tensör eğriliği −∂²w/∂x∂y verir)
         """
         w_xx, w_yy, w_xy = self.spectral_ops.second_derivatives(w)
         
@@ -4111,10 +4117,14 @@ class BeamNeuron3D(nn.Module):
     
     def natural_frequency(self, n: int = 1, theory: str = 'euler') -> float:
         """
-        Doğal frekans (Hz).
-        
+        Doğal açısal frekans ω_n [rad/s] (ModalNeuron ile aynı birim).
+
         Euler-Bernoulli (simply supported):
         ωn = (nπ/L)² · √(EI/ρA)
+
+        Eskiden Hz döndürüyordu; aynı adlı ModalNeuron.natural_frequency rad/s
+        verdiği için birim ikiliği vardı (denetim 2026-10-27, Ç12). Hz için
+        `natural_frequency_hz`.
         """
         EI = self.EI * self.stiffness_modulator.item()
         rhoA = self.rho * self.A
@@ -4127,8 +4137,12 @@ class BeamNeuron3D(nn.Module):
             s = 2 * r / self.L
             omega_euler = (n * math.pi / self.L)**2 * math.sqrt(EI / rhoA)
             omega = omega_euler / math.sqrt(1 + (n * math.pi * s)**2)
-        
-        return omega / (2 * math.pi)  # Hz
+
+        return omega
+
+    def natural_frequency_hz(self, n: int = 1, theory: str = 'euler') -> float:
+        """Doğal frekans f_n = ω_n/2π [Hz]."""
+        return self.natural_frequency(n, theory) / (2 * math.pi)
     
     def critical_buckling_load(self, n: int = 1, K: float = 1.0) -> float:
         """
@@ -4568,7 +4582,7 @@ class SPINE(nn.Module):
         Tam plaka durumunu hesapla.
 
         Args:
-            w: Deplasman alanı [B, Ny, Nx]
+            w: Deplasman alanı [B, Nx, Ny]
 
         Returns:
             PlateState: Tüm durum değişkenleri

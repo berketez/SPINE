@@ -180,8 +180,9 @@ def test_beam_3d():
     assert abs(beam.critical_buckling_load(n=1, K=2.0) - P_ref / 4) / P_ref < 1e-9
     assert abs(beam.critical_buckling_load(n=1, K=0.5) - 4 * P_ref) / P_ref < 1e-9
 
-    # Doğal frekans (Hz döndürür — bilinen API davranışı)
-    f1 = beam.natural_frequency(n=1, theory="euler")
+    # Doğal frekans: natural_frequency_hz Hz verir; natural_frequency 2026-11-16'dan
+    # beri rad/s (ModalNeuron ile aynı birim, Ç12) — tests/test_konvansiyon.py
+    f1 = beam.natural_frequency_hz(n=1, theory="euler")
     f1_ref = (math.pi / L) ** 2 * math.sqrt(E_STEEL * I / (rho * A)) / (2 * math.pi)
     assert abs(f1 - f1_ref) / f1_ref < 1e-9, f"f₁={f1:.3f} Hz vs {f1_ref:.3f} Hz"
 
