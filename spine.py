@@ -511,7 +511,30 @@ class SineBasis(nn.Module):
 # ORTAK PLAKA KAPALI FORMLARI
 # =============================================================================
 
-def plate_critical_load(D: float, Lx: float, Ly: float,
+BendingMatrix = Tuple[Tuple[float, float, float],
+                      Tuple[float, float, float],
+                      Tuple[float, float, float]]
+
+
+def _bending_matrix(D) -> BendingMatrix:
+    """3×3 eğilme rijitliği matrisini (D11 … D66, N·m) değişmez float demetine çevir.
+
+    Sıra CLT'deki gibidir: [[D11, D12, D16], [D12, D22, D26], [D16, D26, D66]];
+    eğrilikler mühendislik tanımıyla κ = (−w_xx, −w_yy, −2w_xy).
+    """
+    rows = [[float(D[i][j]) for j in range(3)] for i in range(3)]
+    if len(D) != 3 or any(len(r) != 3 for r in D):
+        raise ValueError("D matrisi 3×3 olmalı.")
+    scale = max(abs(rows[0][0]), abs(rows[1][1]))
+    if any(abs(rows[i][j] - rows[j][i]) > 1e-12 * scale
+           for i in range(3) for j in range(i)):
+        raise ValueError("D matrisi simetrik olmalı.")
+    if rows[0][0] <= 0 or rows[1][1] <= 0 or rows[2][2] <= 0:
+        raise ValueError("D11, D22 ve D66 pozitif olmalı.")
+    return tuple(tuple(r) for r in rows)
+
+
+def plate_critical_load(D, Lx: float, Ly: float,
                         m: int = 1, n: int = 1,
                         loading: str = "uniaxial",
                         direction: str = "x",
@@ -531,6 +554,12 @@ def plate_critical_load(D: float, Lx: float, Ly: float,
     - uniaxial, y yönü (N_x=0):  N_cr = D(α_m²+α_n²)²/α_n²
     - biaxial (N_x=N_y=N):       N_cr = D(α_m²+α_n²)
 
+    D bir 3×3 eğilme rijitliği matrisi ise (özel ortotropik laminat) sol
+    taraf K = D11 α_m⁴ + 2(D12+2D66) α_m² α_n² + D22 α_n⁴ olur ve yükler
+    sırasıyla K/α_m², K/α_n², K/(α_m²+α_n²) çıkar. D16 ve D26 bu formda
+    yer almaz: sinüs modu bükülme-burulma bağlaşımlı plakanın öz-fonksiyonu
+    değildir ve kapalı form o durumda yükü fazla tahmin eder.
+
     Bu fonksiyon `BucklingNeuron` ve `ThermalNeuron` tarafından ORTAK
     kullanılır; formülün ikinci bir kopyası tutulmaz.
 
@@ -545,6 +574,21 @@ def plate_critical_load(D: float, Lx: float, Ly: float,
     term_x = (m * math.pi / Lx) ** 2
     term_y = (n * math.pi / Ly) ** 2
     s = term_x + term_y
+
+    if not isinstance(D, (int, float)):
+        if mindlin:
+            raise NotImplementedError(
+                "Laminatta Mindlin (enine kayma) düzeltmesi yok: katman G13/G23 "
+                "değerleri ve kayma düzeltme katsayısı modele girmiyor.")
+        Dm = _bending_matrix(D)
+        K = (Dm[0][0] * term_x ** 2
+             + 2 * (Dm[0][1] + 2 * Dm[2][2]) * term_x * term_y
+             + Dm[1][1] * term_y ** 2)
+        if loading == "uniaxial":
+            N_cr = K / (term_x if direction == "x" else term_y)
+        else:
+            N_cr = K / s
+        return N_cr, N_cr
 
     if loading == "uniaxial":
         denom = term_x if direction == "x" else term_y
@@ -729,11 +773,16 @@ class BucklingNeuron(nn.Module):
         resolution: Grid çözünürlüğü
         Lx, Ly: Domain boyutları (m)
         material: Malzeme özellikleri
+        D_matrix: Laminat için 3×3 eğilme rijitliği [[D11,D12,D16],
+            [D12,D22,D26],[D16,D26,D66]] (N·m). Verilirse kritik yük, rezidü
+            ve Rayleigh oranı bu matrisle kurulur; `material.D` yalnız
+            Rayleigh ölçeği olarak kalır.
     """
 
     def __init__(self, resolution: int, Lx: float, Ly: float,
                  material: MaterialProperties,
-                 spectral_ops: Optional[SpectralOps2DStruct] = None):
+                 spectral_ops: Optional[SpectralOps2DStruct] = None,
+                 D_matrix=None):
         super().__init__()
 
         self.resolution = resolution
@@ -741,6 +790,7 @@ class BucklingNeuron(nn.Module):
         self.Ly = Ly
         self.material = material
         self.D = material.D
+        self.D_matrix = None if D_matrix is None else _bending_matrix(D_matrix)
 
         self.spectral_ops = spectral_ops if spectral_ops else \
                            SpectralOps2DStruct(resolution, Lx, Ly)
@@ -790,7 +840,8 @@ class BucklingNeuron(nn.Module):
         term_y = (n * math.pi / self.Ly) ** 2   # α_n²
 
         N_cr, N_cr_kirchhoff = plate_critical_load(
-            self.D, self.Lx, self.Ly, m=m, n=n,
+            self.D if self.D_matrix is None else self.D_matrix,
+            self.Lx, self.Ly, m=m, n=n,
             loading=loading, direction=direction, mindlin=mindlin,
             E=self.material.E, nu=self.material.nu, h=self.material.h)
 
@@ -809,6 +860,25 @@ class BucklingNeuron(nn.Module):
         print(f"{sep}\n{head}\n{sep}")
         print(f"    Plaka: Lx = {self.Lx:.4g} m, Ly = {self.Ly:.4g} m, "
               f"h = {self.material.h:.4g} m")
+        if self.D_matrix is not None:
+            Dm = self.D_matrix
+            print(f"    Laminat eğilme rijitliği [N·m]: D11 = {Dm[0][0]:.6g}, "
+                  f"D12 = {Dm[0][1]:.6g}, D22 = {Dm[1][1]:.6g}, D66 = {Dm[2][2]:.6g}")
+            print(f"      (D16 = {Dm[0][2]:.4g}, D26 = {Dm[1][2]:.4g} kapalı formda yok)")
+            print(f"    Mod (m,n) = ({m},{n})")
+            print(f"      α_m² = (mπ/Lx)² = {term_x:.6g} 1/m²")
+            print(f"      α_n² = (nπ/Ly)² = {term_y:.6g} 1/m²")
+            print(f"      K = D11 α_m⁴ + 2(D12+2D66) α_m²α_n² + D22 α_n⁴")
+            if loading == "uniaxial":
+                d = "α_m²" if direction == "x" else "α_n²"
+                print(f"    Yükleme: tek eksenli ({direction} yönünde)")
+                print(f"      N_cr = K/{d} = {N_cr:.6g} N/m")
+            else:
+                print(f"    Yükleme: iki eksenli (N_x = N_y)")
+                print(f"      N_cr = K/(α_m²+α_n²) = {N_cr:.6g} N/m")
+            print(f"    → N_cr = {N_cr:.6g} N/m  ({N_cr/1e3:.4g} kN/m)")
+            print(sep)
+            return
         print(f"    Eğilme rijitliği  D = E·h³/[12(1-ν²)] = {self.D:.6g} N·m")
         print(f"    Mod (m,n) = ({m},{n})")
         print(f"      α_m² = (mπ/Lx)² = {term_x:.6g} 1/m²")
@@ -852,7 +922,23 @@ class BucklingNeuron(nn.Module):
         λ = ∫(∇²w)² dA / ∫(∂w/∂x)² dA
 
         Bu oran, kritik yük parametresini verir: Ncr = λ · D
+
+        Laminatta (D_matrix verilmişse) pay eğilme enerjisinin kendisidir,
+        κᵀDκ = D11 w_xx² + 2D12 w_xx w_yy + D22 w_yy² + 4D66 w_xy²
+               + 4D16 w_xx w_xy + 4D26 w_yy w_xy,
+        ve λ = ∫κᵀDκ / (D·∫w_x²) olarak D = material.D ölçeğine bölünür;
+        böylece Ncr = λ · D ilişkisi iki durumda da geçerli kalır.
         """
+        if self.D_matrix is not None:
+            Dm = self.D_matrix
+            w_xx, w_yy, w_xy = self.spectral_ops.second_derivatives(w)
+            dw_dx, _ = self.spectral_ops.gradient(w)
+            energy = (Dm[0][0] * w_xx ** 2 + 2 * Dm[0][1] * w_xx * w_yy
+                      + Dm[1][1] * w_yy ** 2 + 4 * Dm[2][2] * w_xy ** 2
+                      + 4 * Dm[0][2] * w_xx * w_xy
+                      + 4 * Dm[1][2] * w_yy * w_xy).mean()
+            return energy / (self.D * ((dw_dx ** 2).mean() + 1e-10))
+
         # Laplacian
         lap_w = self.spectral_ops.laplacian(w)
 
@@ -874,6 +960,11 @@ class BucklingNeuron(nn.Module):
 
         Rezidüel: D∇⁴w + Nx·∂²w/∂x² = 0
 
+        Laminatta (D_matrix verilmişse) eğilme operatörü
+        D11 w_xxxx + 4D16 w_xxxy + 2(D12+2D66) w_xxyy + 4D26 w_xyyy + D22 w_yyyy
+        olur (Whitney 1987); spektral sembolü
+        D11 kx⁴ + 4D16 kx³ky + 2(D12+2D66) kx²ky² + 4D26 kx ky³ + D22 ky⁴.
+
         Args:
             w: Deplasman alanı [B, Ny, Nx]
             Nx: Eksenel yük (opsiyonel, None ise Rayleigh'den tahmin)
@@ -881,6 +972,19 @@ class BucklingNeuron(nn.Module):
         Returns:
             residual: PDE rezidüeli [B, Ny, Nx]
         """
+        if self.D_matrix is not None:
+            Dm = self.D_matrix
+            ops = self.spectral_ops
+            kx, ky = ops.kx, ops.ky
+            symbol = (Dm[0][0] * ops.kx4 + 4 * Dm[0][2] * kx ** 3 * ky
+                      + 2 * (Dm[0][1] + 2 * Dm[2][2]) * ops.kx2_ky2
+                      + 4 * Dm[1][2] * kx * ky ** 3 + Dm[1][1] * ops.ky4)
+            bending = safe_ifft2(symbol * safe_fft2(w)).real
+            w_xx, _, _ = ops.second_derivatives(w)
+            if Nx is None:
+                Nx = self.rayleigh_quotient(w) * self.D * self.load_scale
+            return bending + Nx * w_xx
+
         # Biharmonik
         biharm_w = self.spectral_ops.biharmonic(w)
 
@@ -969,6 +1073,9 @@ class BucklingNeuron(nn.Module):
         return {'m': m, 'n': n, 'N_cr': N_cr}
 
     def extra_repr(self) -> str:
+        if self.D_matrix is not None:
+            return (f"Lx={self.Lx}, Ly={self.Ly}, D11={self.D_matrix[0][0]:.2e}, "
+                    f"D22={self.D_matrix[1][1]:.2e} (laminat)")
         return f"Lx={self.Lx}, Ly={self.Ly}, D={self.D:.2e}"
 
 
@@ -986,15 +1093,23 @@ class StressNeuron(nn.Module):
     Öğrenilen: E_modulator, nu_modulator (2 parametre)
     """
 
-    def __init__(self, material: MaterialProperties):
+    def __init__(self, material: MaterialProperties,
+                 disabled_reason: Optional[str] = None):
         super().__init__()
 
         self.E = material.E
         self.nu = material.nu
+        # Doluysa (ör. laminat: gerilme katmandan katmana değişir) tek E/ν ile
+        # gerilme üreten metotlar sessizce sayı döndürmek yerine hata verir.
+        self.disabled_reason = disabled_reason
 
         # Öğrenilebilir modulatörler
         self.E_modulator = nn.Parameter(torch.ones(1))
         self.nu_modulator = nn.Parameter(torch.ones(1))
+
+    def _check_enabled(self):
+        if self.disabled_reason is not None:
+            raise NotImplementedError(self.disabled_reason)
 
     def forward(self, eps_xx: torch.Tensor, eps_yy: torch.Tensor,
                 gamma_xy: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1008,6 +1123,7 @@ class StressNeuron(nn.Module):
         Returns:
             (sigma_xx, sigma_yy, sigma_xy): Gerilme bileşenleri
         """
+        self._check_enabled()
         E = self.E * self.E_modulator
         nu = self.nu * self.nu_modulator
 
@@ -1085,6 +1201,7 @@ class StressNeuron(nn.Module):
             dict: eps_xx, eps_yy, gamma_xy, sigma_xx, sigma_yy, sigma_xy,
                   sigma_vm
         """
+        self._check_enabled()
         eps_xx, eps_yy, gamma_xy = self.surface_strain(
             kappa_xx, kappa_yy, kappa_xy, z)
         s_xx_b, s_yy_b, s_xy = self.forward(eps_xx, eps_yy, gamma_xy)
@@ -4302,7 +4419,15 @@ class SPINE(nn.Module):
 
     def __init__(self, resolution: int, Lx: float, Ly: float,
                  material: MaterialProperties,
-                 bc_type: BoundaryConditionType = BoundaryConditionType.SIMPLY_SUPPORTED):
+                 bc_type: BoundaryConditionType = BoundaryConditionType.SIMPLY_SUPPORTED,
+                 D_matrix=None):
+        """
+        Args:
+            D_matrix: Laminat için 3×3 eğilme rijitliği (N·m), bkz.
+                `from_laminate`. Verilirse kritik yük, burkulma rezidüsü,
+                momentler ve tanılama enerjisi bu matrisle kurulur; `material`
+                yalnız ölçek olarak kalır ve tek E/ν'lü `stress` kapatılır.
+        """
         super().__init__()
 
         self.resolution = resolution
@@ -4310,14 +4435,20 @@ class SPINE(nn.Module):
         self.Ly = Ly
         self.material = material
         self.bc_type = bc_type
+        self.D_matrix = None if D_matrix is None else _bending_matrix(D_matrix)
 
         # Paylaşılan spektral operatörler
         self.spectral_ops = SpectralOps2DStruct(resolution, Lx, Ly)
 
         # Nöronlar
         self.biharmonic = BiharmonicNeuron(resolution, Lx, Ly, self.spectral_ops)
-        self.buckling = BucklingNeuron(resolution, Lx, Ly, material, self.spectral_ops)
-        self.stress = StressNeuron(material)
+        self.buckling = BucklingNeuron(resolution, Lx, Ly, material, self.spectral_ops,
+                                       D_matrix=self.D_matrix)
+        self.stress = StressNeuron(
+            material,
+            disabled_reason=None if self.D_matrix is None else (
+                "Laminatta gerilme katmandan katmana değişir (σ_k = Q̄_k·z·κ); "
+                "tek E/ν'lü StressNeuron bunu veremez. Katman gerilmesi henüz yok."))
         self.strain = StrainNeuron(resolution, Lx, Ly, self.spectral_ops)
         self.boundary = BoundaryNeuron(resolution, Lx, Ly, bc_type)
 
@@ -4367,11 +4498,18 @@ class SPINE(nn.Module):
         # Momentler (standart Kirchhoff, ShellNeuron3D.bending_moments ile aynı form):
         # M_x = -D(w_xx + ν·w_yy) = D(κ_xx + ν·κ_yy)
         # M_xy = -D(1-ν)·w_xy = D(1-ν)·κ_xy  (κ_xy = -w_xy olduğundan çarpan 1-ν, 2'ye bölünmez)
-        D = self.material.D
-        nu = self.material.nu
-        M_xx = D * (kappa_xx + nu * kappa_yy)
-        M_yy = D * (kappa_yy + nu * kappa_xx)
-        M_xy = D * (1 - nu) * kappa_xy
+        if self.D_matrix is not None:
+            # Laminat: M = D·κ, κ = (κ_xx, κ_yy, 2κ_xy) mühendislik eğriliği
+            Dm = self.D_matrix
+            M_xx = Dm[0][0] * kappa_xx + Dm[0][1] * kappa_yy + 2 * Dm[0][2] * kappa_xy
+            M_yy = Dm[0][1] * kappa_xx + Dm[1][1] * kappa_yy + 2 * Dm[1][2] * kappa_xy
+            M_xy = Dm[0][2] * kappa_xx + Dm[1][2] * kappa_yy + 2 * Dm[2][2] * kappa_xy
+        else:
+            D = self.material.D
+            nu = self.material.nu
+            M_xx = D * (kappa_xx + nu * kappa_yy)
+            M_yy = D * (kappa_yy + nu * kappa_xx)
+            M_xy = D * (1 - nu) * kappa_xy
 
         return PlateState(
             w=w,
@@ -4386,13 +4524,27 @@ class SPINE(nn.Module):
         """Diagnostic değerler."""
         state = self.forward(w)
 
+        if self.D_matrix is not None:
+            # Laminat: ½·ort(Mᵀκ), κ mühendislik eğriliği. Periyodik ızgarada
+            # izotropik yoldaki (D/2)(∇²w)² ortalamasıyla aynı tanımdır
+            # (Gauss eğriliği terimi ortalamada sıfır).
+            kxx, kyy, kxy = self.strain(w)
+            energy = 0.5 * (state.M_xx * kxx + state.M_yy * kyy
+                            + 2 * state.M_xy * kxy).mean().item()
+        else:
+            energy = state.strain_energy(self.material.D, self.material.nu).mean().item()
+
         return {
             'max_displacement': state.max_displacement().item(),
-            'strain_energy': state.strain_energy(self.material.D, self.material.nu).mean().item(),
+            'strain_energy': energy,
             'bc_loss': self.boundary.bc_loss(w).item()
         }
 
     def extra_repr(self) -> str:
+        if self.D_matrix is not None:
+            Dm = self.D_matrix
+            return (f"resolution={self.resolution}, Lx={self.Lx}, Ly={self.Ly}, "
+                    f"D11={Dm[0][0]:.2e}, D22={Dm[1][1]:.2e} (laminat)")
         return f"resolution={self.resolution}, Lx={self.Lx}, Ly={self.Ly}, D={self.material.D:.2e}"
     
     # =========================================================================
@@ -4432,15 +4584,13 @@ class SPINE(nn.Module):
             # İzotropik malzeme
             material = MaterialProperties(E=mat.E, nu=mat.nu, h=h)
         elif isinstance(mat, OrthotropicMaterial):
-            # Ortotropik malzeme - eşdeğer izotropik yaklaşım
-            # D_eq ≈ (D11 * D22)^0.5
-            E_eq = (mat.E1 * mat.E2) ** 0.5
-            nu_eq = mat.nu12
-            material = MaterialProperties(E=E_eq, nu=nu_eq, h=h)
-            warnings.warn(
-                f"Ortotropik malzeme '{material_name}' eşdeğer izotropik olarak kullanıldı. "
-                f"Gerçek ortotropik analiz için SPINE.from_laminate() kullanın."
-            )
+            # Tek katman, lifler x yönünde (0°): CLT ile D11 = Q11·h³/12 …,
+            # Q payında (1 − ν12·ν21). Eski eşdeğer izotropik yol (E=√(E1E2),
+            # payda 1 − ν12²) T300'de burkulma yükünü 1,55× güvensiz veriyordu
+            # (denetim 2026-10-27, M8).
+            laminate = CompositeLaminate([Ply(angle=0.0, thickness=h, material=mat)])
+            return cls.from_laminate(laminate, Lx=Lx, Ly=Ly,
+                                     resolution=resolution, bc_type=bc_type)
         else:
             raise ValueError(f"Desteklenmeyen malzeme tipi: {type(mat)}")
         
@@ -4472,58 +4622,40 @@ class SPINE(nn.Module):
             bc_type: Sınır koşulu tipi
         
         Returns:
-            SPINE: Hazır model (eşdeğer rijitlikle)
+            SPINE: Laminatın D matrisiyle kurulmuş model.
+
+        Kritik yük, burkulma rezidüsü, momentler ve tanılama enerjisi D
+        matrisini kullanır (eskiden yalnız get_critical_load_orthotropic
+        kullanıyordu, gerisi √(D11·D22), ν=0,3 eşdeğerine düşüyordu; [0/90]s
+        plakada 1,42× güvensiz — denetim 2026-10-27, M3). `model.material`
+        yalnız ölçektir: E = 12(1−ν²)√(D11·D22)/h³, ν = 0,3. Tek E/ν'lü
+        `model.stress` laminatta kapalıdır.
         """
         if not MATERIALS_AVAILABLE:
             raise ImportError("materials.py bulunamadı.")
-        
-        # Laminat ABD matrisleri
+
         A, B, D_matrix = laminate.get_ABD_matrices()
-        
-        # Eşdeğer izotropik rijitlik: D_eq = (D11 * D22)^0.5
-        D_eq = (D_matrix[0, 0] * D_matrix[1, 1]) ** 0.5
-        
-        # D = Eh³/[12(1-ν²)] formülünden E ve ν tahmini
+
+        # Ölçek malzemesi (Rayleigh oranı ve repr için; fizik D matrisinden)
         h = laminate.total_thickness
-        # Varsayılan ν = 0.3 kullan, E'yi D'den hesapla
-        nu_eq = 0.3
-        E_eq = D_eq * 12 * (1 - nu_eq**2) / h**3
-        
-        material = MaterialProperties(E=E_eq, nu=nu_eq, h=h)
-        
-        # Gerçek D matrisini sakla (ortotropik analiz için)
-        model = cls(resolution=resolution, Lx=Lx, Ly=Ly, material=material, bc_type=bc_type)
+        D_ref = (D_matrix[0, 0] * D_matrix[1, 1]) ** 0.5
+        nu_ref = 0.3
+        material = MaterialProperties(E=D_ref * 12 * (1 - nu_ref**2) / h**3,
+                                      nu=nu_ref, h=h)
+
+        model = cls(resolution=resolution, Lx=Lx, Ly=Ly, material=material,
+                    bc_type=bc_type, D_matrix=D_matrix)
         model._laminate = laminate
-        model._D_matrix = D_matrix
-        
         return model
-    
+
     def get_critical_load_orthotropic(self, m: Optional[int] = None,
                                       n: Optional[int] = None) -> float:
         """
-        Ortotropik/laminat için kritik burkulma yükü.
+        `get_critical_load` ile aynı (geriye uyum için tutuluyor).
 
-        CLT formülü kullanır (SPINE.from_laminate ile oluşturulmuşsa).
-        m ve n verilmezse en düşük yükü veren mod taranır (bkz.
-        `get_critical_load`).
+        Laminat modelinde get_critical_load artık D matrisini kullanır.
         """
-        if hasattr(self, '_D_matrix'):
-            D = self._D_matrix
-            D11, D12, D22, D66 = D[0,0], D[0,1], D[1,1], D[2,2]
-
-            a, b = self.Lx, self.Ly
-
-            def yuk(m, n):
-                term1 = D11 * (m**4) / (a**4)
-                term2 = 2 * (D12 + 2*D66) * (m**2 * n**2) / (a**2 * b**2)
-                term3 = D22 * (n**4) / (b**4)
-                return (math.pi**2) * (term1 + term2 + term3) / (m**2 / a**2)
-
-            if m is None and n is None:
-                return _en_dusuk_mod(yuk, a, b)[0]
-            return yuk(1 if m is None else m, 1 if n is None else n)
-        else:
-            return self.get_critical_load(m, n)
+        return self.get_critical_load(m, n)
     
     @staticmethod
     def list_materials() -> List[str]:
