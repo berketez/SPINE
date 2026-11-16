@@ -1238,6 +1238,65 @@ class StressNeuron(nn.Module):
 
         return out
 
+    def plate_surface_stress_envelope(self, kappa_xx: torch.Tensor,
+                                      kappa_yy: torch.Tensor,
+                                      kappa_xy: torch.Tensor,
+                                      h: float,
+                                      membrane_xx: float = 0.0,
+                                      membrane_yy: float = 0.0,
+                                      vm_eps: float = 0.0,
+                                      explain: bool = False,
+                                      label: str = "") -> Dict[str, torch.Tensor]:
+        r"""
+        İki yüzey (z = ±h/2) gerilme zarfı: noktasal en büyük von Mises.
+
+        Kirchhoff'ta σ(z) = σ_membran + z·C·κ kalınlık boyunca doğrusaldır;
+        σ_vm(z)² z'de dışbükey ikinci derece polinom olduğundan en büyük
+        değer iki yüzeyden birindedir. Bası membranı varken eğilme bir
+        yüzeyde basıyı hafifletir, öbüründe artırır; tek yüzeye bakmak
+        kritik değeri kaçırabilir (örnek 2'de SF_akma %5,6 güvensizdi —
+        denetim 2026-10-27, A3).
+
+        Args:
+            kappa_xx, kappa_yy, kappa_xy: Eğrilik alanları.
+            h: Plaka kalınlığı (m); yüzeyler z = +h/2 ve z = −h/2.
+            membrane_xx, membrane_yy: Düzlem içi gerilme katkıları [Pa]
+                (bası negatif).
+            vm_eps, explain, label: `plate_surface_stress` ile aynı.
+
+        Returns:
+            dict: 'top' ve 'bottom' (her biri `plate_surface_stress` çıktısı),
+                  'sigma_vm' (noktasal en büyük), 'face' (+1 üst, −1 alt;
+                  eşitlikte +1).
+        """
+        top = self.plate_surface_stress(kappa_xx, kappa_yy, kappa_xy, z=h / 2,
+                                        membrane_xx=membrane_xx,
+                                        membrane_yy=membrane_yy, vm_eps=vm_eps)
+        bottom = self.plate_surface_stress(kappa_xx, kappa_yy, kappa_xy, z=-h / 2,
+                                           membrane_xx=membrane_xx,
+                                           membrane_yy=membrane_yy, vm_eps=vm_eps)
+        alt_kritik = bottom['sigma_vm'] > top['sigma_vm']
+        sigma_vm = torch.where(alt_kritik, bottom['sigma_vm'], top['sigma_vm'])
+        face = torch.where(alt_kritik, -1, 1).to(torch.int8)
+
+        if explain:
+            sep = "-" * 68
+            head = "  StressNeuron — iki yüzey gerilme zarfı"
+            if label:
+                head += f" [{label}]"
+            vt, vb = top['sigma_vm'].max().item(), bottom['sigma_vm'].max().item()
+            print(f"{sep}\n{head}\n{sep}")
+            print(f"    h = {h:.4g} m   |   membran: σ_xx = {membrane_xx/1e6:.6g} MPa, "
+                  f"σ_yy = {membrane_yy/1e6:.6g} MPa")
+            print(f"    z = +h/2:  max σ_vm = {vt/1e6:.6g} MPa")
+            print(f"    z = −h/2:  max σ_vm = {vb/1e6:.6g} MPa")
+            print(f"    σ(z) doğrusal → σ_vm'nin kalınlık boyunca en büyüğü yüzeylerde")
+            print(f"    → kritik yüzey: {'−h/2 (alt)' if vb > vt else '+h/2 (üst)'}, "
+                  f"max σ_vm = {max(vt, vb)/1e6:.6g} MPa")
+            print(sep)
+
+        return {'top': top, 'bottom': bottom, 'sigma_vm': sigma_vm, 'face': face}
+
     def extra_repr(self) -> str:
         return f"E={self.E:.2e}, nu={self.nu}"
 
