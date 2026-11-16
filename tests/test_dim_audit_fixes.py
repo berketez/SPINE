@@ -47,9 +47,15 @@ def test_kirchhoff_stress_includes_poisson_coupling():
     q = 1000.0
     sx_measured, sy_measured = neuron.max_stress(q)
 
-    # Aynı w'yi al, türevleri hesapla, formülleri manuel uygula
-    w = neuron.solve(q)
-    w_xx, w_yy, _ = neuron.spectral_ops.second_derivatives(w)
+    # Aynı çözümün ANALİTİK eğrilikleri (Navier serisi), formülleri manuel uygula.
+    # Bilinçli çeviri (2026-11-16, denetim Ç10): eskiden burada w'nin FFT türevi
+    # alınıyordu ve test max_stress'in FFT yolunu birebir kilitliyordu; basit
+    # mesnetli alan periyodik olmadığından o yol σ'yı 20× büyük veriyordu.
+    # max_stress artık solve_navier eğriliklerini kullanır. Bu test yalnız ν
+    # çapraz terimini sınar; büyüklüğün bağımsız referansı (Lévy tek serisi)
+    # tests/test_spektral_periyodik.py'de.
+    out = neuron.solve_navier(q)
+    w_xx, w_yy = out['w_xx'], out['w_yy']
     z = mat.h / 2.0
     nu = mat.nu
     pre = -mat.E * z / (1 - nu ** 2)

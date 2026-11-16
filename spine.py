@@ -37,6 +37,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.fft import fft2, ifft2, fftfreq
+import functools
 import importlib.util
 import math
 import os
@@ -302,6 +303,22 @@ class SpectralOps2DStruct(nn.Module):
     - Biharmonik (∇⁴) operatörü built-in
     - Yapısal mekanik için optimize
 
+    VARSAYIM — ALAN PERİYODİKTİR. Türevler FFT ile alınır; FFT alanı
+    x ∈ [0, L) üzerinde L-periyodik sayar ve dalga sayıları L/N aralığıyla
+    (x_j = jL/N ızgarası) kurulur. Bu yüzden:
+      • Periyodik olmayan alanda (basit mesnetli sin(mπx/L), ankastre,
+        serbest kenar) türevler YANLIŞTIR: tek m'de pencerenin iki ucunda
+        eğim sıçraması vardır, Gibbs salınımı bütün alana yayılır. Ölçülen
+        (denetim 2026-10-27, Ç10): StaticNeuron.max_stress 20×, BeamNeuron3D
+        M 24–96×, V 490–7800×, Rayleigh oranı λ 4,6–24× (burkulma), ω 2–5×
+        (modal). Bu yollar sinüs tabanına taşındı (bkz. `_sine_coefficients`,
+        `StaticNeuron.solve_navier`).
+      • linspace(0, L, N) ızgarasında (SPINE nöronlarının mod şekilleri)
+        periyodik alanda bile türevler (N/(N−1))^k ölçek sapması taşır.
+    Basit mesnetli dikdörtgende analitik yol: sinüs tabanı. Ankastre /
+    serbest kenar ve genel geometri için spektral onarım YOK — mesh hattı
+    (spine_mesh) kullanılmalı.
+
     Args:
         resolution: Grid çözünürlüğü (Nx = Ny = resolution)
         Lx: x yönünde domain uzunluğu (m)
@@ -506,6 +523,123 @@ class SineBasis(nn.Module):
         """Belirli bir modu getir."""
         idx = (m - 1) * self.n_modes_y + (n - 1)
         return self.basis[idx]
+
+
+# =============================================================================
+# SİNÜS TABANI YARDIMCILARI (basit mesnetli dikdörtgen; denetim Ç10)
+# =============================================================================
+#
+# linspace(0, L, N) düğümlerinde (x_j = jL/(N−1)) sin(mπx/L) tabanı, m = 1 …
+# N−2, ayrık olarak diktir (DST-I):
+#     Σ_j sin(mπj/(N−1)) sin(pπj/(N−1)) = (N−1)/2 · δ_mp.
+# Dolayısıyla örneklenmiş bir alanın sinüs katsayıları TAM ters dönüşümle
+# bulunur ve türevler katsayılar üzerinden analitik alınır (FFT'nin
+# periyodiklik varsayımı yok). Taban w = 0 sınırını varsayar; sınır
+# düğümlerinde sin = 0 olduğundan oradaki değerler katsayıya girmez.
+
+# Sinüs tabanına verilen alanda sınırdaki en büyük |w|, alanın en büyük
+# |w|'sinin bu kesrini aşarsa alan "sınırda sıfır" sayılmaz ve uyarılır.
+SINE_BOUNDARY_RTOL = 1e-5
+
+# Periyodik-alan ve sınır uyarıları: her kaynak için süreç başına bir kez.
+_TEK_SEFERLIK_UYARILAR: set = set()
+
+
+def _uyar_bir_kez(anahtar: str, mesaj: str, stacklevel: int = 3) -> None:
+    """`anahtar` için uyarıyı süreç başına bir kez ver (tekrar eden çağrıda sessiz)."""
+    if anahtar in _TEK_SEFERLIK_UYARILAR:
+        return
+    _TEK_SEFERLIK_UYARILAR.add(anahtar)
+    warnings.warn(mesaj, UserWarning, stacklevel=stacklevel)
+
+
+def _periyodik_uyari(kaynak: str, oneri: str) -> None:
+    """FFT türevli kamu yolu periyodik olmayan alanda kullanılabilir: bir kez uyar."""
+    _uyar_bir_kez(
+        f"periyodik:{kaynak}",
+        f"{kaynak}: türevler FFT ile alınır ve alan PERİYODİK varsayılır. "
+        f"Basit mesnetli / ankastre / serbest kenarlı (periyodik olmayan) alanda "
+        f"sonuç yanlıştır (denetim Ç10). {oneri}",
+        stacklevel=4)
+
+
+@functools.lru_cache(maxsize=64)
+def _trig_table(n_points: int, n_modes: int, kind: str,
+                dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """[n_modes, n_points] tablo: sin ya da cos (mπ j/(N−1)), m = 1 … n_modes.
+
+    linspace(0, L, N) düğümlerinde sin(mπx/L) / cos(mπx/L) değerleridir.
+    Açı tam sayı (m·j) mod 2(N−1) ile indirgenir, float64'te hesaplanıp
+    istenen dtype/cihaza taşınır (büyük m·j'de float32 açı yuvarlaması yok).
+    Önbelleklenir; çıkarım kipinde ilk kez kurulsa bile sonradan autograd'da
+    kullanılabilsin diye normal tensör olarak üretilir.
+    """
+    if n_points < 3:
+        raise ValueError(f"Sinüs tabanı için en az 3 düğüm gerekir, {n_points} verildi.")
+    M = n_points - 1
+    with torch.inference_mode(False):
+        m = torch.arange(1, n_modes + 1, dtype=torch.int64)
+        j = torch.arange(n_points, dtype=torch.int64)
+        aci = torch.remainder(torch.outer(m, j), 2 * M).to(torch.float64) * (math.pi / M)
+        tablo = torch.sin(aci) if kind == "sin" else torch.cos(aci)
+        return tablo.to(dtype=dtype).to(device=device)
+
+
+@functools.lru_cache(maxsize=64)
+def _sin_cos_overlap(n_modes: int, dtype: torch.dtype,
+                     device: torch.device) -> torch.Tensor:
+    """[n_modes, n_modes] boyutsuz örtüşme: (1/L)∫₀ᴸ sin(mπx/L)·cos(pπx/L) dx.
+
+    m ≠ p için m(1 − (−1)^{m+p}) / (π(m² − p²)), m = p için 0. Laminatın
+    D16/D26 terimlerinde (∫w_xx·w_xy, ∫w_yy·w_xy) gerekir: sin ve cos
+    tabanları birbirine dik değildir.
+    """
+    with torch.inference_mode(False):
+        m = torch.arange(1, n_modes + 1, dtype=torch.float64)[:, None]
+        p = torch.arange(1, n_modes + 1, dtype=torch.float64)[None, :]
+        tek = ((m + p) % 2 == 1).to(torch.float64)          # 1 − (−1)^{m+p} = 2·tek
+        payda = torch.where(m == p, torch.ones_like(m * p), m ** 2 - p ** 2)
+        ortusme = 2.0 * tek * m / (math.pi * payda)
+        return ortusme.to(dtype=dtype).to(device=device)
+
+
+def _sine_coefficients(w: torch.Tensor) -> torch.Tensor:
+    r"""linspace ızgarasındaki w [..., Nx, Ny] → sinüs katsayıları W [..., Nx−2, Ny−2].
+
+        w(x_i, y_j) = Σ_mn W_mn · sin(mπx_i/Lx) · sin(nπy_j/Ly)
+
+    ayrık DST-I tersiyle:
+        W_mn = 4/((Nx−1)(Ny−1)) · Σ_ij w_ij sin(mπi/(Nx−1)) sin(nπj/(Ny−1)).
+
+    Lx, Ly gerekmez (yalnız düğüm indeksine bağlı). Matris çarpımıdır;
+    gradyan w'ye akar. Taban w = 0 sınırını varsayar.
+    """
+    Nx, Ny = w.shape[-2], w.shape[-1]
+    Sx = _trig_table(Nx, Nx - 2, "sin", w.dtype, w.device)
+    Sy = _trig_table(Ny, Ny - 2, "sin", w.dtype, w.device)
+    return (4.0 / ((Nx - 1) * (Ny - 1))) * (Sx @ w @ Sy.T)
+
+
+def _sine_wavenumbers(n_modes: int, L: float, like: torch.Tensor) -> torch.Tensor:
+    """α_m = mπ/L, m = 1 … n_modes (like'ın dtype ve cihazında)."""
+    m = torch.arange(1, n_modes + 1, dtype=like.dtype, device=like.device)
+    return m * (math.pi / L)
+
+
+def _check_zero_boundary(w: torch.Tensor, kaynak: str) -> None:
+    """Sinüs tabanına verilen alan sınırda sıfır değilse bir kez uyar."""
+    with torch.no_grad():
+        olcek = w.abs().max()
+        sinir = torch.stack([w[..., 0, :].abs().max(), w[..., -1, :].abs().max(),
+                             w[..., :, 0].abs().max(), w[..., :, -1].abs().max()]).max()
+        sifir_degil = bool((sinir > SINE_BOUNDARY_RTOL * olcek).item())
+    if sifir_degil:
+        _uyar_bir_kez(
+            f"sinir:{kaynak}",
+            f"{kaynak}: sinüs tabanı w = 0 sınırını varsayar, verilen alan sınırda "
+            f"sıfır değil (en büyük |w_sınır|/|w| > {SINE_BOUNDARY_RTOL:g}). Sınır "
+            f"değerleri katsayılara girmez; sonuç bu kısmı yok sayar.",
+            stacklevel=4)
 
 
 # =============================================================================
@@ -725,7 +859,11 @@ class BiharmonicNeuron(nn.Module):
     Kirchhoff-Love plaka teorisinin temel operatörü.
 
     PINN'de 4x autograd zinciri → gradient vanishing/exploding
-    SPINE'da spektral k⁴ çarpımı → TEK ADIM, TAM DOĞRU
+    SPINE'da spektral k⁴ çarpımı → tek adım; YALNIZ PERİYODİK alanda doğru.
+
+    Periyodik alan varsayar (bkz. SpectralOps2DStruct): basit mesnetli
+    sin(mπx/L) modunda ∇⁴w yanlıştır (denetim Ç10). Basit mesnetli
+    dikdörtgende sinüs katsayılarıyla (α²+β²)²W_mn kullanın.
 
     Öğrenilen: rigidity_modulator (1 parametre)
 
@@ -753,8 +891,11 @@ class BiharmonicNeuron(nn.Module):
             w: Deplasman alanı [B, Nx, Ny]
 
         Returns:
-            ∇⁴w: Biharmonik [B, Nx, Ny]
+            ∇⁴w: Biharmonik [B, Nx, Ny]  (periyodik alan varsayımıyla)
         """
+        _periyodik_uyari("BiharmonicNeuron.forward",
+                         "Basit mesnetli dikdörtgende sinüs tabanı (_sine_coefficients) "
+                         "ya da StaticNeuron.solve_navier kullanın.")
         biharm = self.spectral_ops.biharmonic(w)
         return self.rigidity_modulator * biharm
 
@@ -923,18 +1064,74 @@ class BucklingNeuron(nn.Module):
         return w
 
     def rayleigh_quotient(self, w: torch.Tensor) -> torch.Tensor:
-        """
-        Rayleigh Quotient hesapla.
+        r"""
+        Rayleigh oranı — basit mesnetli dikdörtgen, SİNÜS TABANINDA.
 
-        λ = ∫(∇²w)² dA / ∫(∂w/∂x)² dA
+        λ = ∫(∇²w)² dA / ∫(∂w/∂x)² dA,     N_x,cr ≈ λ · D
 
-        Bu oran, kritik yük parametresini verir: Ncr = λ · D
+        w, modülün linspace(0, L, N) ızgarasında örneklenmiş, sınırda sıfır
+        olan bir alandır (`mode_shape` ile aynı ızgara). Alan ayrık DST-I ile
+        sinüs katsayılarına çevrilir (W_mn, bkz. `_sine_coefficients`) ve
+        integraller katsayılardan TAM alınır (α_m = mπ/Lx, β_n = nπ/Ly):
+
+            ∫(∇²w)² dA = (LxLy/4) Σ W_mn² (α_m² + β_n²)²
+            ∫ w_x²  dA = (LxLy/4) Σ W_mn² α_m²
+
+        Tek mod sin(mπx/Lx)·sin(nπy/Ly) için λ·D analitik N_cr(m, n)'ye
+        makine hassasiyetinde eşittir. w = 0 sınırında Gauss eğriliği
+        integrali sıfır olduğundan ∫(∇²w)² eğilme enerjisinin kendisidir.
+        Eskiden türevler FFT ile alınıyordu (periyodik alan varsayımı):
+        sin(πx/a)·sin(πy/b) modunda λ 18× (kare) – 24× (2:1) büyük çıkıyordu
+        (denetim Ç10). Hesap matris çarpımıdır; gradyan w'ye akar.
 
         Laminatta (D_matrix verilmişse) pay eğilme enerjisinin kendisidir,
         κᵀDκ = D11 w_xx² + 2D12 w_xx w_yy + D22 w_yy² + 4D66 w_xy²
                + 4D16 w_xx w_xy + 4D26 w_yy w_xy,
         ve λ = ∫κᵀDκ / (D·∫w_x²) olarak D = material.D ölçeğine bölünür;
-        böylece Ncr = λ · D ilişkisi iki durumda da geçerli kalır.
+        böylece Ncr = λ · D ilişkisi iki durumda da geçerli kalır. D16/D26
+        terimlerinde sin ve cos tabanları dik olmadığından örtüşme
+        integralleri (bkz. `_sin_cos_overlap`) tam alınır.
+
+        Batch [B, Nx, Ny] verilirse oran bütün batch üzerinden TEK sayıdır
+        (eski davranış; örnek başına oran Ç12b'de).
+
+        Periyodik alan için eski FFT yolu `_rayleigh_quotient_periodic`'tedir
+        (`forward` rezidüsü onunla tutarlı kalsın diye orada kullanılır).
+        """
+        _check_zero_boundary(w, "BucklingNeuron.rayleigh_quotient")
+        W = _sine_coefficients(w)
+        Kx, Ky = W.shape[-2], W.shape[-1]
+        al = _sine_wavenumbers(Kx, self.Lx, W)[:, None]      # α_m
+        be = _sine_wavenumbers(Ky, self.Ly, W)[None, :]      # β_n
+        al2, be2 = al ** 2, be ** 2
+        W2 = W ** 2
+        # integral/(Lx·Ly) = ızgara ortalamasının karşılığı (eski .mean() ile aynı ölçek)
+        n_alan = w.numel() // (w.shape[-2] * w.shape[-1])
+        ort_wx2 = (W2 * al2).sum() / (4 * n_alan)
+
+        if self.D_matrix is None:
+            ort_lap2 = (W2 * (al2 + be2) ** 2).sum() / (4 * n_alan)
+            return ort_lap2 / (ort_wx2 + 1e-10)
+
+        Dm = self.D_matrix
+        sembol = (Dm[0][0] * al2 ** 2 + 2 * (Dm[0][1] + 2 * Dm[2][2]) * al2 * be2
+                  + Dm[1][1] * be2 ** 2)
+        enerji = (W2 * sembol).sum() / (4 * n_alan)
+        if Dm[0][2] != 0.0 or Dm[1][2] != 0.0:
+            # w_xx = Σ −α²W sin·sin,  w_yy = Σ −β²W sin·sin,  w_xy = Σ αβW cos·cos
+            Ox = _sin_cos_overlap(Kx, W.dtype, W.device)
+            Oy = _sin_cos_overlap(Ky, W.dtype, W.device)
+            T = Ox @ (al * be * W) @ Oy.T          # Σ_pq Ox[m,p]·(αβW)_pq·Oy[n,q]
+            ort_xx_xy = ((-al2 * W) * T).sum() / n_alan
+            ort_yy_xy = ((-be2 * W) * T).sum() / n_alan
+            enerji = enerji + 4 * Dm[0][2] * ort_xx_xy + 4 * Dm[1][2] * ort_yy_xy
+        return enerji / (self.D * (ort_wx2 + 1e-10))
+
+    def _rayleigh_quotient_periodic(self, w: torch.Tensor) -> torch.Tensor:
+        """Eski FFT Rayleigh oranı — YALNIZ periyodik alanda doğru.
+
+        `forward` rezidüsü FFT türevli olduğu için (periyodik alan) Nx
+        verilmediğinde kestirim de aynı varsayımla buradan alınır.
         """
         if self.D_matrix is not None:
             Dm = self.D_matrix
@@ -972,6 +1169,14 @@ class BucklingNeuron(nn.Module):
         olur (Whitney 1987); spektral sembolü
         D11 kx⁴ + 4D16 kx³ky + 2(D12+2D66) kx²ky² + 4D26 kx ky³ + D22 ky⁴.
 
+        PERİYODİK ALAN VARSAYAR: türevler FFT ile alınır (bkz.
+        SpectralOps2DStruct). Basit mesnetli mod şeklinde (`mode_shape`)
+        rezidü sıfır çıkmaz, kenar şeritlerinde büyük hata taşır (denetim
+        Ç10). Nx verilmezse Rayleigh kestirimi de aynı varsayımla FFT
+        yolundan (`_rayleigh_quotient_periodic`) alınır; basit mesnetli alanda
+        kritik yük için `rayleigh_quotient` (sinüs tabanı) ya da
+        `analytical_critical_load` kullanın.
+
         Args:
             w: Deplasman alanı [B, Nx, Ny]
             Nx: Eksenel yük (opsiyonel, None ise Rayleigh'den tahmin)
@@ -979,6 +1184,9 @@ class BucklingNeuron(nn.Module):
         Returns:
             residual: PDE rezidüeli [B, Nx, Ny]
         """
+        _periyodik_uyari("BucklingNeuron.forward (burkulma rezidüsü)",
+                         "Basit mesnetli dikdörtgende kritik yük için "
+                         "analytical_critical_load ya da rayleigh_quotient (sinüs tabanı).")
         if self.D_matrix is not None:
             Dm = self.D_matrix
             ops = self.spectral_ops
@@ -989,7 +1197,7 @@ class BucklingNeuron(nn.Module):
             bending = safe_ifft2(symbol * safe_fft2(w)).real
             w_xx, _, _ = ops.second_derivatives(w)
             if Nx is None:
-                Nx = self.rayleigh_quotient(w) * self.D * self.load_scale
+                Nx = self._rayleigh_quotient_periodic(w) * self.D * self.load_scale
             return bending + Nx * w_xx
 
         # Biharmonik
@@ -999,8 +1207,8 @@ class BucklingNeuron(nn.Module):
         w_xx, w_yy, _ = self.spectral_ops.second_derivatives(w)
 
         if Nx is None:
-            # Rayleigh quotient'tan Nx tahmin et
-            lambda_r = self.rayleigh_quotient(w)
+            # Rayleigh kestirimi — rezidüyle aynı (periyodik) varsayım
+            lambda_r = self._rayleigh_quotient_periodic(w)
             Nx = lambda_r * self.D * self.load_scale
 
         # Rezidüel
@@ -1334,6 +1542,10 @@ class StrainNeuron(nn.Module):
     (materials.py) MÜHENDİSLİK burulma eğriliği kullanır: κ_xy,müh = 2·κ_xy =
     -2∂²w/∂x∂y. İki yol kendi moment formülüyle aynı M_xy'yi verir
     (tests/test_konvansiyon.py).
+
+    Türevler FFT ile alınır: PERİYODİK ALAN VARSAYAR (bkz.
+    SpectralOps2DStruct). Basit mesnetli plakada analitik eğrilikler için
+    `StaticNeuron.solve_navier` ('kappa_xx', 'kappa_yy', 'kappa_xy').
     """
 
     def __init__(self, resolution: int, Lx: float, Ly: float,
@@ -1817,17 +2029,29 @@ class StaticNeuron(nn.Module):
     
     def max_stress(self, q: float) -> Tuple[float, float]:
         """
-        Maksimum eğilme gerilmeleri (Kirchhoff plate teorisi, tam form).
+        Uniform q altında en büyük eğilme gerilmeleri (Kirchhoff, tam form),
+        ızgara düğümleri üzerinden |σ|'nın en büyüğü, z = h/2 yüzeyinde.
 
         σ_xx = -E·z/(1-ν²) · (∂²w/∂x² + ν·∂²w/∂y²)
         σ_yy = -E·z/(1-ν²) · (∂²w/∂y² + ν·∂²w/∂x²)
 
+        Eğrilikler `solve_navier` ile aynı Navier serisinden ANALİTİK
+        türevle alınır (w ile aynı tek modlar, m,n ≤ n_modes). Eskiden w'nin
+        FFT türevi kullanılıyordu; basit mesnetli alan periyodik olmadığından
+        kare plakada σ 20× büyük çıkıyordu (denetim 2026-10-27, P4 / Ç10).
+
+        `stiffness_modulator` bir E çarpanıdır (Ç11): çözüm s·D ile, gerilme
+        s·E ile kurulur; saf eğilme gerilmesi s'den bağımsız çıkar.
+
         Not: Eğrilik gösteriminde κ_x = -∂²w/∂x², κ_y = -∂²w/∂y² alınır;
         bu nedenle σ = E·z/(1-ν²) · (κ_x + ν·κ_y) ile aynı formdur ve
         `bending_moments` Mx = D(κ_x + ν·κ_y) formülüyle tutarlıdır.
+        Izgara çift düğümlüyse merkez düğümde değildir; tepe değeri için
+        tek resolution kullanın.
         """
-        w = self.solve(q)
-        w_xx, w_yy, _ = self.spectral_ops.second_derivatives(w)
+        out = self.solve_navier(q)
+        w_xx, w_yy = out['w_xx'], out['w_yy']
+        olcek = self.stiffness_modulator.squeeze()
 
         z_max = self.material.h / 2
         E = self.material.E
@@ -1835,8 +2059,8 @@ class StaticNeuron(nn.Module):
 
         # Kirchhoff plate stress — ν cross-coupling terimleri dahil
         prefactor = -E * z_max / (1 - nu**2)
-        sigma_xx = prefactor * (w_xx + nu * w_yy)
-        sigma_yy = prefactor * (w_yy + nu * w_xx)
+        sigma_xx = prefactor * (w_xx + nu * w_yy) * olcek
+        sigma_yy = prefactor * (w_yy + nu * w_xx) * olcek
 
         return sigma_xx.abs().max().item(), sigma_yy.abs().max().item()
     
@@ -1961,16 +2185,30 @@ class ModalNeuron(nn.Module):
         return M_mn * omega**2
     
     def rayleigh_quotient(self, w: torch.Tensor) -> torch.Tensor:
-        """
-        Rayleigh quotient ile frekans tahmini.
-        
+        r"""
+        Rayleigh oranıyla açısal frekans kestirimi [rad/s] — basit mesnetli
+        dikdörtgen, SİNÜS TABANINDA.
+
         ω² = ∫D(∇²w)² dA / ∫ρh·w² dA
+
+        w, modülün linspace ızgarasında sınırda sıfır olan alandır. Alan
+        sinüs katsayılarına çevrilir (`_sine_coefficients`) ve integraller
+        katsayılardan tam alınır:
+            ∫(∇²w)² dA = (LxLy/4) Σ W_mn²(α_m²+β_n²)²,   ∫w² dA = (LxLy/4) Σ W_mn².
+        Tek modda ω analitik ω_mn'ye eşittir. Eskiden ∇²w FFT ile alınıyordu
+        (periyodik alan varsayımı): (1,1) modunda ω 5× büyük çıkıyordu
+        (denetim Ç10). Modülatörler bu kestirime (eskisi gibi) girmez.
         """
-        lap_w = self.spectral_ops.laplacian(w)
-        
-        bending_energy = self.D * (lap_w ** 2).mean()
-        kinetic_ref = self.rho * self.h * (w ** 2).mean()
-        
+        _check_zero_boundary(w, "ModalNeuron.rayleigh_quotient")
+        W = _sine_coefficients(w)
+        al = _sine_wavenumbers(W.shape[-2], self.Lx, W)[:, None]
+        be = _sine_wavenumbers(W.shape[-1], self.Ly, W)[None, :]
+        W2 = W ** 2
+        n_alan = w.numel() // (w.shape[-2] * w.shape[-1])
+
+        bending_energy = self.D * (W2 * (al ** 2 + be ** 2) ** 2).sum() / (4 * n_alan)
+        kinetic_ref = self.rho * self.h * W2.sum() / (4 * n_alan)
+
         omega_sq = bending_energy / (kinetic_ref + 1e-10)
         return torch.sqrt(omega_sq)
     
@@ -3420,6 +3658,10 @@ class NonlinearNeuron(nn.Module):
     Burada:
     - [F,w] = F,xx·w,yy + F,yy·w,xx - 2F,xy·w,xy (Airy bracket)
     - F: Airy gerilme fonksiyonu
+
+    Bütün türevler ve ∇⁻⁴ FFT ile alınır: PERİYODİK ALAN VARSAYAR (bkz.
+    SpectralOps2DStruct). Basit mesnetli / ankastre plakada sonuç
+    yanlıştır (denetim Ç10); bu kalemde onarılmadı — mesh hattına yönlendirme.
     
     Args:
         resolution: Grid çözünürlüğü
@@ -3602,7 +3844,9 @@ class SpectralOps3D(nn.Module):
     """
     3D Spektral Türev Operatörleri.
     
-    FFT tabanlı gradient, Laplacian ve ilgili türevler.
+    FFT tabanlı gradient, Laplacian ve ilgili türevler. PERİYODİK ALAN
+    VARSAYAR (bkz. SpectralOps2DStruct); periyodik olmayan alanda türevler
+    yanlıştır (denetim Ç10).
     
     Args:
         resolution: Grid çözünürlüğü (Nx = Ny = Nz = resolution)
@@ -3876,6 +4120,10 @@ class ShellNeuron3D(nn.Module):
     Membran kuvvetleri: Nx, Ny, Nxy (N/m)
     Eğilme momentleri: Mx, My, Mxy (Nm/m)
     Kesme kuvvetleri: Qx, Qy (N/m)
+
+    `membrane_strains` ve `curvatures` FFT türevlidir: PERİYODİK ALAN
+    VARSAYAR (bkz. SpectralOps2DStruct; denetim Ç10). Bünye bağıntıları
+    (`membrane_forces`, `bending_moments`) türev almaz, her alanda geçerlidir.
     
     Args:
         resolution: Grid çözünürlüğü
@@ -4042,7 +4290,15 @@ class BeamNeuron3D(nn.Module):
     Timoshenko (kalın kiriş, kayma etkili):
     κGA·(dψ/dx - d²w/dx²) = 0
     EI·d²ψ/dx² + κGA·(dw/dx - ψ) = 0
-    
+
+    Statik çözüm İKİ UCU BASİT MESNETLİ kiriş içindir: sinüs serisi
+    w = Σ W_n sin(α_n x), α_n = nπ/L, ızgara linspace(0, L, N). Moment ve
+    kesme seri katsayılarından ANALİTİK alınır (bkz.
+    `euler_bernoulli_fields`). Eskiden w'nin FFT türevi kullanılıyordu;
+    basit mesnetli alan periyodik olmadığından M 24–96×, V 490–7800× hatalı
+    çıkıyordu (denetim 2026-10-27, P3 / Ç10). Ankastre / konsol kiriş için
+    bu sınıfta çözüm yok — mesh hattı (çerçeve elemanı) kullanılmalı.
+
     Args:
         length: Kiriş uzunluğu (m)
         resolution: Grid çözünürlüğü
@@ -4052,13 +4308,19 @@ class BeamNeuron3D(nn.Module):
         kappa: Kayma düzeltme faktörü (dikdörtgen için ~5/6, dairesel için ~0.9)
         nu: Poisson oranı (boyutsuz). `material` verilmediyse zorunludur.
         material: MaterialProperties — verilirse E ve nu otomatik alınır.
+        n_modes: Sinüs serisi mod sayısı (1 … resolution−2). None →
+            resolution−2, yani ızgaranın çözebildiği bütün modlar. Kesme
+            serisi mesnette ~1/n_modes hızıyla yakınsar (uniform yükte
+            N = 101'de mesnet kesmesi %0,8 düşük); moment ve çökme çok
+            daha hızlı (~1/n_modes², ~1/n_modes⁴). Eski sabit değer 19 idi.
     """
 
     def __init__(self, length: float, resolution: int,
                  E: Optional[float] = None, I: float = 1.0, A: float = 1.0,
                  rho: float = 7850, kappa: float = 5/6,
                  nu: Optional[float] = None,
-                 material: Optional[MaterialProperties] = None):
+                 material: Optional[MaterialProperties] = None,
+                 n_modes: Optional[int] = None):
         super().__init__()
 
         # Malzemeyi çözümle: material > (E, nu) > hata
@@ -4103,11 +4365,19 @@ class BeamNeuron3D(nn.Module):
         self.kGA = self.shear_stiffness
         self.GA = self.shear_stiffness
         
+        # Sinüs serisi mod sayısı: linspace ızgarasında DST-I'in çözebildiği
+        # en büyük mod resolution−2'dir.
+        en_cok = resolution - 2
+        self.n_modes = en_cok if n_modes is None else int(n_modes)
+        if not 1 <= self.n_modes <= en_cok:
+            raise ValueError(f"BeamNeuron3D: n_modes 1 … {en_cok} (resolution−2) "
+                             f"aralığında olmalı, {n_modes} verildi.")
+
         # 1D Grid
         x = torch.linspace(0, length, resolution)
         self.register_buffer('x', x)
         
-        # Dalga sayıları (1D)
+        # Dalga sayıları (1D) — yalnız `derivative` (periyodik FFT) için
         k = fftfreq(resolution, d=length/resolution) * 2 * math.pi
         self.register_buffer('k', k)
         self.register_buffer('k2', k**2)
@@ -4125,7 +4395,17 @@ class BeamNeuron3D(nn.Module):
         return torch.fft.ifft(f_hat)
     
     def derivative(self, f: torch.Tensor, order: int = 1) -> torch.Tensor:
-        """Spektral türev."""
+        """FFT spektral türev — PERİYODİK ALAN VARSAYAR.
+
+        Basit mesnetli kiriş alanı (sin(nπx/L), linspace ızgarası) periyodik
+        değildir; bu türev orada yanlıştır (denetim Ç10: M 24–96×, V
+        490–7800×). Moment/kesme artık bunu kullanmaz (`bending_moment`,
+        `shear_force`, `euler_bernoulli_fields` sinüs tabanında); bu yöntem
+        yalnız periyodik alan için korunmuştur.
+        """
+        _periyodik_uyari("BeamNeuron3D.derivative",
+                         "Basit mesnetli kirişte bending_moment / shear_force "
+                         "(sinüs tabanı) kullanın.")
         f_hat = self.fft1(f)
         
         if order == 1:
@@ -4139,31 +4419,87 @@ class BeamNeuron3D(nn.Module):
         
         return df
     
-    def euler_bernoulli_solve(self, q: torch.Tensor) -> torch.Tensor:
+    def _alpha(self, like: torch.Tensor) -> torch.Tensor:
+        """α_n = nπ/L, n = 1 … n_modes."""
+        return _sine_wavenumbers(self.n_modes, self.L, like)
+
+    def load_coefficients(self, q: Union[torch.Tensor, float]) -> torch.Tensor:
+        r"""
+        Yükün sinüs katsayıları q_n = (2/L)∫₀ᴸ q(x) sin(α_n x) dx.
+
+        İntegral ızgaranın kendi aralığıyla (dx = L/(N−1)) yamuk kuralıyla
+        alınır. Eskiden dx = L/N kullanılıyordu: her katsayı (N−1)/N küçük
+        çıkıyordu (N = 64'te −%1,6; plakadaki Ç9 ile aynı hata).
+
+        Args:
+            q: [..., N] yük alanı [N/m] ya da sabit (float). Son eksen x.
+
+        Returns:
+            q_n: [..., n_modes]
         """
-        Euler-Bernoulli denklemi çözümü.
-        
-        EI·d⁴w/dx⁴ = q
-        
-        Simply supported BC için Navier serisi.
+        ref = q if torch.is_tensor(q) else self.x
+        N = self.resolution
+        dx = self.L / (N - 1)
+        agirlik = torch.full((N,), dx, dtype=ref.dtype, device=ref.device)
+        agirlik[0] = agirlik[-1] = 0.5 * dx
+        S = _trig_table(N, self.n_modes, "sin", ref.dtype, ref.device)
+        return (2.0 / self.L) * ((q * agirlik) @ S.T)
+
+    def sine_coefficients(self, w: torch.Tensor) -> torch.Tensor:
+        r"""
+        Sınırda sıfır bir alanın sinüs katsayıları W_n (ayrık DST-I tersi):
+        W_n = (2/(N−1)) Σ_j w_j sin(nπj/(N−1)), n = 1 … n_modes.
+
+        n_modes = N−2 iken w_j = Σ W_n sin(α_n x_j) tam geri kurulur;
+        daha az modda dik izdüşümdür.
+        """
+        N = self.resolution
+        S = _trig_table(N, self.n_modes, "sin", w.dtype, w.device)
+        return (2.0 / (N - 1)) * (w @ S.T)
+
+    def euler_bernoulli_fields(self, q: Union[torch.Tensor, float]
+                               ) -> Dict[str, torch.Tensor]:
+        r"""
+        Basit mesnetli Euler-Bernoulli kirişi — çökme, eğim, moment, kesme.
+
+            W_n = q_n / (EI α_n⁴)
+            w  = Σ W_n sin(α_n x)
+            w' = Σ α_n W_n cos(α_n x)
+            M  = −EI w''  = Σ EI α_n² W_n sin(α_n x)
+            V  = dM/dx = −EI w''' = Σ EI α_n³ W_n cos(α_n x)
+
+        Türevler katsayılardan analitiktir (FFT yok). Bağımsız denetim
+        (uniform q): M = qx(L−x)/2, V = q(L/2 − x), w_max = 5qL⁴/(384EI).
+        Gradyan q'ya ve stiffness_modulator'a akar.
+
+        Returns:
+            dict: displacement, slope, moment, shear, coefficients (W_n)
         """
         EI = self.EI * self.stiffness_modulator
-        
-        w = torch.zeros_like(self.x)
-        
-        # Fourier serisi çözümü
-        for n in range(1, 20):
-            # Yük katsayısı
-            phi_n = torch.sin(n * math.pi * self.x / self.L)
-            q_n = 2 / self.L * (q * phi_n).sum() * (self.L / self.resolution)
-            
-            # Deplasman katsayısı
-            alpha_n = n * math.pi / self.L
-            w_n = q_n / (EI * alpha_n**4)
-            
-            w = w + w_n * phi_n
-        
-        return w
+        q_n = self.load_coefficients(q)
+        al = self._alpha(q_n)
+        W = q_n / (EI * al ** 4)
+        S = _trig_table(self.resolution, self.n_modes, "sin", W.dtype, W.device)
+        C = _trig_table(self.resolution, self.n_modes, "cos", W.dtype, W.device)
+        return {
+            'displacement': W @ S,
+            'slope': (al * W) @ C,
+            'moment': (EI * al ** 2 * W) @ S,
+            'shear': (EI * al ** 3 * W) @ C,
+            'coefficients': W,
+        }
+
+    def euler_bernoulli_solve(self, q: Union[torch.Tensor, float]) -> torch.Tensor:
+        """
+        Euler-Bernoulli denklemi çözümü (basit mesnetli, sinüs serisi).
+
+        EI·d⁴w/dx⁴ = q,   W_n = q_n/(EI α_n⁴),   n = 1 … n_modes.
+        """
+        EI = self.EI * self.stiffness_modulator
+        q_n = self.load_coefficients(q)
+        W = q_n / (EI * self._alpha(q_n) ** 4)
+        S = _trig_table(self.resolution, self.n_modes, "sin", W.dtype, W.device)
+        return W @ S
     
     def natural_frequency(self, n: int = 1, theory: str = 'euler') -> float:
         """
@@ -4230,30 +4566,46 @@ class BeamNeuron3D(nn.Module):
     
     def bending_moment(self, w: torch.Tensor) -> torch.Tensor:
         """
-        Eğilme momenti.
-        
-        M = -EI·d²w/dx²
+        Eğilme momenti M = -EI·d²w/dx² — sinüs tabanında.
+
+        w (uçlarda sıfır, basit mesnetli) `sine_coefficients` ile W_n'ye
+        çevrilir, M = Σ EI α_n² W_n sin(α_n x). Eskiden FFT türevi (periyodik
+        alan varsayımı) kullanılıyordu (denetim Ç10).
+
+        w'den türev almak kötü koşulludur: w'nin yuvarlama gürültüsü α_n² ile
+        büyür. float32 w ile uniform yükte ölçülen M hatası N = 101'de
+        %0,04, N = 256'da %0,7 (float64'te ikisi de < %0,02). Yük biliniyorsa
+        `euler_bernoulli_fields(q)['moment']` tercih edin.
         """
         EI = self.EI * self.stiffness_modulator
-        d2w = self.derivative(w, order=2)
-        return -EI * d2w
+        W = self.sine_coefficients(w)
+        al = self._alpha(W)
+        S = _trig_table(self.resolution, self.n_modes, "sin", W.dtype, W.device)
+        return (EI * al ** 2 * W) @ S
     
     def shear_force(self, w: torch.Tensor) -> torch.Tensor:
         """
-        Kesme kuvveti.
-        
-        V = -EI·d³w/dx³
+        Kesme kuvveti V = -EI·d³w/dx³ = dM/dx — sinüs tabanında.
+
+        V = Σ EI α_n³ W_n cos(α_n x). Üçüncü türev olduğu için w'deki yuvarlama
+        gürültüsünü α_n³ ile büyütür: float32 w ile uniform yükte ölçülen V
+        hatası N = 101'de %2, N = 256'da %150 (yöntemden bağımsız; sonlu fark
+        da ε/h³ ile aynı yere varır). float64 w'de N = 256'da %0,3 (mesnet
+        kesmesi serisinin ~1/n_modes yakınsaması). Yük biliniyorsa
+        `euler_bernoulli_fields(q)['shear']` (doğrudan q_n'den) kullanın.
         """
         EI = self.EI * self.stiffness_modulator
-        d3w = self.derivative(w, order=3)
-        return -EI * d3w
+        W = self.sine_coefficients(w)
+        al = self._alpha(W)
+        C = _trig_table(self.resolution, self.n_modes, "cos", W.dtype, W.device)
+        return (EI * al ** 3 * W) @ C
     
     def max_stress(self, w: torch.Tensor, c: float) -> float:
         """
         Maksimum eğilme gerilmesi.
-        
-        σ = Mc/I
-        
+
+        σ = Mc/I,  M = `bending_moment(w)` (sinüs tabanı; basit mesnetli w).
+
         Args:
             c: Nötr eksene mesafe (m)
         """
@@ -4263,16 +4615,16 @@ class BeamNeuron3D(nn.Module):
     
     def forward(self, q: torch.Tensor) -> Dict[str, torch.Tensor]:
         """
-        Kiriş analizi.
+        Kiriş analizi (basit mesnetli): moment ve kesme doğrudan yük
+        katsayılarından (`euler_bernoulli_fields`).
         """
-        w = self.euler_bernoulli_solve(q)
-        M = self.bending_moment(w)
-        V = self.shear_force(w)
+        alan = self.euler_bernoulli_fields(q)
+        w = alan['displacement']
         
         return {
             'displacement': w,
-            'moment': M,
-            'shear': V,
+            'moment': alan['moment'],
+            'shear': alan['shear'],
             'max_displacement': w.abs().max().item()
         }
     
@@ -4631,12 +4983,22 @@ class SPINE(nn.Module):
         """
         Tam plaka durumunu hesapla.
 
+        Eğimler ve eğrilikler FFT ile alınır: PERİYODİK ALAN VARSAYAR (bkz.
+        SpectralOps2DStruct). Basit mesnetli mod şeklinde (`get_mode_shape`)
+        momentler kenar şeritlerinde yanlış, merkezde (N/(N−1))² ölçek
+        sapmalıdır (denetim Ç10; onarım bu kalemde yok). Basit mesnetli
+        plakada analitik eğrilik/moment için `StaticNeuron.solve_navier`;
+        ankastre/serbest kenar ve genel geometri için mesh hattı.
+
         Args:
             w: Deplasman alanı [B, Nx, Ny]
 
         Returns:
             PlateState: Tüm durum değişkenleri
         """
+        _periyodik_uyari("SPINE.forward (eğim/eğrilik/moment)",
+                         "Basit mesnetli plakada analitik eğrilik için "
+                         "StaticNeuron.solve_navier; genel sınır koşulu için mesh hattı.")
         # Eğimler
         theta_x, theta_y = self.spectral_ops.gradient(w)
 
