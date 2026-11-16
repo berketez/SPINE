@@ -1699,17 +1699,35 @@ class StaticNeuron(nn.Module):
         Yük alanından Navier katsayılarını hesapla.
 
         qmn = (4/LW) ∫∫ q(x,y)·sin(mπx/L)·sin(nπy/W) dxdy
+
+        İntegral, ızgaranın kendi aralığıyla (dx = Lx/(N−1), linspace(0, L, N))
+        yamuk kuralıyla alınır. Eşit aralıklı ızgarada sinüslerin ayrık
+        dikliği sayesinde tek sinüs modu yük katsayısını TAM verir. Eskiden
+        (q·φ).mean()·Lx·Ly kullanılıyordu, yani dx = L/N: her katsayı
+        ((N−1)/N)² küçük çıkıyordu (N=64'te −%3,1; denetim 2026-10-27, P1).
+
+        Args:
+            q: [Nx, Ny] yük alanı (batch desteklenmez; eskiden batch sessizce
+               ortalamaya iniyordu).
         """
+        if q.dim() != 2:
+            raise NotImplementedError(
+                f"navier_coefficients: q [Nx, Ny] olmalı, {tuple(q.shape)} verildi "
+                f"(batch yük henüz desteklenmiyor).")
+        N = self.resolution
+        dx, dy = self.Lx / (N - 1), self.Ly / (N - 1)
+        wts = torch.ones(N, dtype=self.X.dtype, device=self.X.device)
+        wts[0] = wts[-1] = 0.5
+        agirlik = torch.outer(wts, wts) * (dx * dy)       # yamuk ağırlıkları
+        qw = q * agirlik
         coeffs = []
         for m in range(1, self.n_modes + 1):
             for n in range(1, self.n_modes + 1):
                 phi_mn = torch.sin(m * math.pi * self.X / self.Lx) * \
                          torch.sin(n * math.pi * self.Y / self.Ly)
-                
-                # Numerik integrasyon (trapez kuralı)
-                q_mn = (4 / (self.Lx * self.Ly)) * (q * phi_mn).mean() * self.Lx * self.Ly
+                q_mn = (4 / (self.Lx * self.Ly)) * (qw * phi_mn).sum()
                 coeffs.append(q_mn)
-        
+
         return torch.stack(coeffs)
     
     def solve(self, q: Union[torch.Tensor, float]) -> torch.Tensor:
