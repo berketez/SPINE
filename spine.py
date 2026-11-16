@@ -1527,7 +1527,7 @@ class StaticNeuron(nn.Module):
                      pdelta_mindlin: bool = False,
                      n_modes: Optional[int] = None,
                      max_amplification: float = 50.0,
-                     ratio_cap: float = 0.99,
+                     ratio_cap: Optional[float] = None,
                      stiffness_scale: Optional[torch.Tensor] = None,
                      explain: bool = False,
                      label: str = "") -> Dict[str, torch.Tensor]:
@@ -1563,8 +1563,14 @@ class StaticNeuron(nn.Module):
                 False ise payda ince-plaka (Kirchhoff) kritik yüküdür.
             n_modes: Seri mod sayısı (None → self.n_modes).
             max_amplification: r_mn ≥ 1 olduğunda (burkulmuş mod) kullanılan
-                sonlu büyütme tavanı — çözüm ıraksamasın diye.
-            ratio_cap: r_mn için üst kırpma (varsayılan 0.99).
+                sonlu YER TUTUCU büyütme — tarama ıraksamasın diye. Lineer P-Δ
+                burkulma ötesinde geçersizdir; bu durumda `buckled` True olur
+                ve uyarı verilir, sonuç fiziksel çökme değildir.
+            ratio_cap: r_mn için isteğe bağlı üst kırpma. Varsayılan YOK:
+                r < 1'de büyütme kesin 1/(1 − r)'dir. Eskiden varsayılan 0,99
+                idi ve 0,99 ≤ r < 1'de büyütmeyi sessizce 100'de kesiyordu
+                (r = 0,999'da doğrusu 1000; güvensiz — denetim 2026-10-27,
+                P2/A15). Açıkça verilirse uygulanır ama uyarı verilir.
             stiffness_scale: Rijitliği çarpan opsiyonel tensör. Verilmezse
                 modülün kendi `stiffness_modulator` parametresi kullanılır.
                 Ters problemde dışarıdan optimize edilen bir değişkeni
@@ -1597,6 +1603,9 @@ class StaticNeuron(nn.Module):
         w_yy = torch.zeros_like(X)
         w_xy = torch.zeros_like(X)
 
+        if ratio_cap is not None:
+            warnings.warn(f"solve_navier: ratio_cap={ratio_cap} P-Δ büyütmesini "
+                          f"keser; r > ratio_cap modlarda çökme düşük (güvensiz) çıkar.")
         r_max = 0.0
         n_terms = 0
         for m in range(1, n_modes + 1, 2):        # uniform yükte yalnız tek modlar
@@ -1621,7 +1630,8 @@ class StaticNeuron(nn.Module):
                 r_mn_val = r_mn.detach().item()
                 r_max = max(r_max, r_mn_val)
                 if r_mn_val < 1.0:
-                    amp = 1.0 / (1.0 - torch.clamp(r_mn, max=ratio_cap))
+                    r_eff = r_mn if ratio_cap is None else torch.clamp(r_mn, max=ratio_cap)
+                    amp = 1.0 / (1.0 - r_eff)
                 else:
                     amp = max_amplification
 
@@ -1639,6 +1649,11 @@ class StaticNeuron(nn.Module):
                 w_xy = w_xy + (alpha_m * alpha_n) * W * cm * cn
                 n_terms += 1
 
+        if r_max >= 1.0:
+            warnings.warn(f"solve_navier: en az bir mod burkuldu (r_max = {r_max:.4g} ≥ 1). "
+                          f"Lineer P-Δ burkulma ötesinde geçersiz; o modlarda büyütme "
+                          f"yer tutucu {max_amplification:g} — çökme fiziksel değil, "
+                          f"doğrusal olmayan (von Kármán) çözüm gerekir.")
         out = {
             'w': w, 'w_xx': w_xx, 'w_yy': w_yy, 'w_xy': w_xy,
             # StrainNeuron konvansiyonu: κ_ij = -w_ij
@@ -1671,7 +1686,7 @@ class StaticNeuron(nn.Module):
         print(f"    w_mn = q_mn/[D(α_m²+α_n²)²],  q_mn = 16q/(π²mn)")
         if mindlin:
             print("    Mindlin kayma esnekliği çarpanı uygulandı")
-        amp1 = (1.0 / (1.0 - min(out['r_max'], 0.99)) if out['r_max'] < 1.0
+        amp1 = (1.0 / (1.0 - out['r_max']) if out['r_max'] < 1.0
                 else float('inf'))
         print(f"    P-Δ: en büyük mod oranı r = N/N_cr,mn = {out['r_max']:.6f}"
               f"  → büyütme ≈ {amp1:.4f}×")
