@@ -62,9 +62,13 @@ class MeshModel:
         cell_type: CELL_TYPES anahtarlarından biri.
         boundary_sets: sınır kümesi adı → (n_facet, m) int64 sınır elemanı
             bağlantısı (FACET_TYPES[cell_type] türünde). Her sınır kenarı/yüzü
-            TAM OLARAK bir kümede bulunur.
+            TAM OLARAK bir kümede bulunur. Yön: 2B'de parça kenarın SOLUNDA
+            (dış sınır saat yönünün tersine, delik saat yönünde); 3B'de yüz
+            normali dışarı bakar. Küme adı ASCII tanımlayıcı, en çok 60
+            karakter (spine_mesh.boundary dayatır).
         mesh_id: points, cells ve boundary_sets'ten SHA-256 özeti (hex).
-            Her sonuç hangi mesh'ten çıktığını bununla taşır.
+            Her sonuç hangi mesh'ten çıktığını bununla taşır. Düğüm ve eleman
+            SIRASINA bağlıdır: aynı mesh yeniden numaralanırsa kimlik değişir.
         meta: serbest bilgi (kaynak dosya, gmsh sürümü, eleman boyutu …).
     """
     points: np.ndarray
@@ -113,10 +117,15 @@ class MeshModel:
 #                 [±1,0,0], [0,±1,0], [0,0,±1])
 #   displacement  verilen bileşenler sabitlenir (None = serbest bileşen), metre
 #   traction      yüzey kuvveti t [Pa] (kuvvet / sınır yüzey alanı).
+#                 CalculiX yalnız yüzeye dik basınç alır; teğetsel bileşen
+#                 için köprü varsayılan olarak hata verir (bkz. referees).
 #                 plane_stress'te sınır yüzey alanı = kenar uzunluğu × kalınlık;
 #                 kümeye etkiyen toplam kuvvet = t × alan. Tutarlı (consistent)
 #                 düğüm yüküne çevrilir, düğüme toplu yük olarak DEĞİL.
 
+# plane_stress GERÇEK 2B düzlem gerilmedir (σ_zz = 0, kalınlık yalnız çarpan).
+# CalculiX'in CPS elemanları bunu içeride 3B kamaya açıp kalınlığa bağlı
+# fark üretiyor (ölçüldü, f34f8d8); köprü CPE + dönüştürülmüş malzeme kullanır.
 ANALYSES = ("linear_static",)
 MODELS = ("plane_stress", "solid3d")
 BC_TYPES = ("fixed", "free", "symmetry", "displacement", "traction")
@@ -147,6 +156,8 @@ def check_card_schema(card: dict) -> None:
     if not isinstance(bnd, dict) or not bnd:
         raise CardError("boundary sözlüğü boş olamaz; her küme açıkça yazılır.")
     for name, bc in bnd.items():
+        if not isinstance(bc, dict):
+            raise CardError(f"'{name}': koşul sözlük olmalı, ör. {{'type': 'fixed'}}.")
         kind = bc.get("type")
         if kind not in BC_TYPES:
             raise CardError(f"'{name}': type {BC_TYPES} içinden olmalı.")
