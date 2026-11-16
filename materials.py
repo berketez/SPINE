@@ -28,6 +28,7 @@ Yazar: SPINE Project
 import torch
 import torch.nn as nn
 import numpy as np
+import copy
 import math
 from typing import Dict, List, Tuple, Optional, Union
 from dataclasses import dataclass, field
@@ -117,6 +118,16 @@ class IsotropicMaterial:
         ])
         return C
     
+    def get_Q_matrix(self) -> np.ndarray:
+        """Düzlem gerilme indirgenmiş rijitlik [Q] (= get_C_matrix)."""
+        return self.get_C_matrix()
+
+    def get_Q_bar_matrix(self, theta_deg: float) -> np.ndarray:
+        """Dönüştürülmüş rijitlik [Q̄]: izotropik malzemede açıdan bağımsızdır,
+        Q̄ = Q. Metal katmanlı (karma) laminatlarda CLT için gerekir (eskiden
+        AttributeError — denetim 2026-10-27, M13)."""
+        return self.get_C_matrix()
+
     def get_C_matrix_3D(self) -> np.ndarray:
         """
         3D rijitlik matrisi (Voigt notasyonu) [6x6].
@@ -496,7 +507,7 @@ class CompositeLaminate:
     
     def stacking_sequence(self) -> str:
         """Katman dizilimi string olarak."""
-        angles = [f"{int(ply.angle)}" for ply in self.plies]
+        angles = [f"{ply.angle:g}" for ply in self.plies]   # 22.5 → "22.5" (int() "22" yazıyordu)
         return f"[{'/'.join(angles)}]"
     
     def __repr__(self):
@@ -838,7 +849,11 @@ class MaterialLibrary:
         ),
         "carbon_epoxy_T700": OrthotropicMaterial(
             "Karbon/Epoksi T700 (Yüksek Mukavemet)", 
-            E1=230e9, E2=10e9, G12=8e9, nu12=0.25, rho=1550,
+            # E1: Toray T700S Data Sheet (rev. 2025): %60 lifli epoksi katman 0°
+            # çekme modülü 19 Msi = 134 GPa (ASTM D3039). Eski değer 230 GPa
+            # lifin kendi modülüydü (denetim 2026-10-27, M11). Diğer değerler
+            # bu düzeltmede kaynaktan doğrulanmadı.
+            E1=134e9, E2=10e9, G12=8e9, nu12=0.25, rho=1550,
             Xt=2100e6, Xc=1400e6, Yt=55e6, Yc=220e6, S12=75e6,
             alpha1=-0.4e-6, alpha2=25e-6
         ),
@@ -956,13 +971,26 @@ class MaterialLibrary:
         **_orthotropic_composites
     }
     
+    # Kullanıcının eklediği anahtarlar (yalnız bunlar silinebilir/ezilebilir)
+    _custom_keys: set = set()
+
+    @classmethod
+    def _categories(cls) -> Dict[str, dict]:
+        return {"metal": cls._isotropic_metals, "polymer": cls._isotropic_polymers,
+                "ceramic": cls._isotropic_ceramics, "special": cls._isotropic_special,
+                "composite": cls._orthotropic_composites}
+
     @classmethod
     def get(cls, name: str) -> Union[IsotropicMaterial, OrthotropicMaterial]:
-        """Malzeme adına göre malzeme döndür."""
+        """Malzeme adına göre malzemenin BAĞIMSIZ bir kopyasını döndür.
+
+        Eskiden paylaşılan nesne dönüyordu: get('steel_304').E = 1.0 bütün
+        süreçte kütüphaneyi bozuyordu (denetim 2026-10-27, M9).
+        """
         if name not in cls._all_materials:
             raise ValueError(f"Malzeme bulunamadı: '{name}'. "
                            f"Kullanılabilir: {list(cls._all_materials.keys())}")
-        return cls._all_materials[name]
+        return copy.deepcopy(cls._all_materials[name])
     
     @classmethod
     def list_all(cls) -> List[str]:
@@ -1010,9 +1038,40 @@ class MaterialLibrary:
         return len(cls._all_materials)
     
     @classmethod
-    def add_custom(cls, key: str, material: Union[IsotropicMaterial, OrthotropicMaterial]):
-        """Özel malzeme ekle."""
-        cls._all_materials[key] = material
+    def add_custom(cls, key: str, material: Union[IsotropicMaterial, OrthotropicMaterial],
+                   category: Optional[str] = None, overwrite: bool = False):
+        """Özel malzeme ekle (kopyası saklanır).
+
+        Args:
+            category: 'metal', 'polymer', 'ceramic', 'special', 'composite' ya da
+                None; verilirse ilgili list_* listesinde de görünür.
+            overwrite: yalnız daha önce add_custom ile eklenmiş anahtarı ezer;
+                kütüphane malzemesi hiçbir zaman ezilmez.
+        """
+        cats = cls._categories()
+        if category is not None and category not in cats:
+            raise ValueError(f"Kategori {sorted(cats)} içinden olmalı: '{category}'")
+        if key in cls._all_materials:
+            if key not in cls._custom_keys:
+                raise ValueError(f"'{key}' kütüphane malzemesi; ezilemez.")
+            if not overwrite:
+                raise ValueError(f"'{key}' zaten ekli; ezmek için overwrite=True.")
+            cls.remove_custom(key)
+        kopya = copy.deepcopy(material)
+        cls._all_materials[key] = kopya
+        if category is not None:
+            cats[category][key] = kopya
+        cls._custom_keys.add(key)
+
+    @classmethod
+    def remove_custom(cls, key: str):
+        """add_custom ile eklenmiş malzemeyi kaldır (kütüphane malzemesi silinmez)."""
+        if key not in cls._custom_keys:
+            raise ValueError(f"'{key}' özel eklenmiş bir malzeme değil.")
+        cls._all_materials.pop(key, None)
+        for d in cls._categories().values():
+            d.pop(key, None)
+        cls._custom_keys.discard(key)
     
     @classmethod
     def info(cls, name: str) -> str:
@@ -1043,13 +1102,15 @@ class MaterialLibrary:
             info += f"G12 = {mat.G12/1e9:.1f} GPa\n"
             info += f"ν12 = {mat.nu12:.3f}\n"
             info += f"ρ   = {mat.rho:.0f} kg/m³\n"
-            if mat.Xt:
+            alanlar = [("Xt", mat.Xt, "Fiber çekme"), ("Xc", mat.Xc, "Fiber basma"),
+                       ("Yt", mat.Yt, "Enine çekme"), ("Yc", mat.Yc, "Enine basma"),
+                       ("S12", mat.S12, "Kayma")]
+            if any(v is not None for _, v, _ in alanlar):
+                # Eksik değer "—" yazılır (eskiden None/1e6 TypeError — M13)
                 info += f"\nMukavemet:\n"
-                info += f"  Xt = {mat.Xt/1e6:.0f} MPa (Fiber çekme)\n"
-                info += f"  Xc = {mat.Xc/1e6:.0f} MPa (Fiber basma)\n"
-                info += f"  Yt = {mat.Yt/1e6:.0f} MPa (Enine çekme)\n"
-                info += f"  Yc = {mat.Yc/1e6:.0f} MPa (Enine basma)\n"
-                info += f"  S12 = {mat.S12/1e6:.0f} MPa (Kayma)\n"
+                for ad, v, aciklama in alanlar:
+                    deger = f"{v/1e6:.0f} MPa" if v is not None else "—"
+                    info += f"  {ad} = {deger} ({aciklama})\n"
         
         return info
 
@@ -1070,10 +1131,14 @@ class AdvancedMaterialNeuron(nn.Module):
         super().__init__()
         self.scale = nn.Parameter(torch.ones(1))
     
+    def _scale_like(self, x: torch.Tensor) -> torch.Tensor:
+        # float32 Parameter float64 girdiyi float32'ye indirmesin (M12)
+        return self.scale.to(dtype=x.dtype, device=x.device)
+
     def plate_rigidity_isotropic(self, E: torch.Tensor, nu: torch.Tensor, 
                                   h: torch.Tensor) -> torch.Tensor:
         """İzotropik plaka rijitliği: D = Eh³/[12(1-ν²)]"""
-        return self.scale * E * h**3 / (12 * (1 - nu**2))
+        return self._scale_like(E) * E * h**3 / (12 * (1 - nu**2))
     
     def plate_rigidity_orthotropic(self, E1: torch.Tensor, E2: torch.Tensor,
                                     G12: torch.Tensor, nu12: torch.Tensor,
@@ -1093,12 +1158,13 @@ class AdvancedMaterialNeuron(nn.Module):
         Q66 = G12
         
         factor = h**3 / 12
-        
+        sc = self._scale_like(Q11)
+
         return {
-            'D11': self.scale * Q11 * factor,
-            'D12': self.scale * Q12 * factor,
-            'D22': self.scale * Q22 * factor,
-            'D66': self.scale * Q66 * factor
+            'D11': sc * Q11 * factor,
+            'D12': sc * Q12 * factor,
+            'D22': sc * Q22 * factor,
+            'D66': sc * Q66 * factor
         }
     
     def forward(self, material: Union[IsotropicMaterial, OrthotropicMaterial],
@@ -1106,16 +1172,22 @@ class AdvancedMaterialNeuron(nn.Module):
         """
         Malzemeden rijitlik hesapla.
         """
+        # torch.as_tensor: alan zaten tensörse grafı korur (torch.tensor kopyası
+        # koparıyordu, M12); dtype kalınlıktan alınır (float64 korunur).
+        dtype = (h.dtype if torch.is_tensor(h) and h.is_floating_point()
+                 else torch.get_default_dtype())
+        def t(v):
+            return torch.as_tensor(v, dtype=dtype)
         if material.material_type == MaterialType.ISOTROPIC:
-            E = torch.tensor(material.E, dtype=torch.float32)
-            nu = torch.tensor(material.nu, dtype=torch.float32)
+            E = t(material.E)
+            nu = t(material.nu)
             D = self.plate_rigidity_isotropic(E, nu, h)
             return {'D': D, 'type': 'isotropic'}
         else:
-            E1 = torch.tensor(material.E1, dtype=torch.float32)
-            E2 = torch.tensor(material.E2, dtype=torch.float32)
-            G12 = torch.tensor(material.G12, dtype=torch.float32)
-            nu12 = torch.tensor(material.nu12, dtype=torch.float32)
+            E1 = t(material.E1)
+            E2 = t(material.E2)
+            G12 = t(material.G12)
+            nu12 = t(material.nu12)
             D_dict = self.plate_rigidity_orthotropic(E1, E2, G12, nu12, h)
             D_dict['type'] = 'orthotropic'
             return D_dict
