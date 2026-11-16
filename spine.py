@@ -1942,8 +1942,9 @@ class CrackNeuron(nn.Module):
     
     Args:
         material: Malzeme özellikleri
-        crack_length: Çatlak uzunluğu (m)
-        width: Numune genişliği (m)
+        crack_length: Merkez çatlakta YARI çatlak boyu a (toplam 2a);
+            kenar çatlakta çatlak derinliği a (m)
+        width: TAM numune genişliği W (m) — iki çatlak türünde de aynı anlam
     """
     
     def __init__(self, material: MaterialProperties,
@@ -1963,26 +1964,45 @@ class CrackNeuron(nn.Module):
     
     def geometry_factor_center(self, a_W: float) -> float:
         """
-        Merkezi çatlak için geometri faktörü Y(a/W).
-        
-        Sonsuz plaka: Y = 1
-        Sonlu genişlik: Y = √(sec(πa/2W))
+        Merkez çatlak (toplam boy 2a, tam genişlik W) için geometri faktörü.
+
+        α = 2a/W = a/b (b = W/2 yarı genişlik) ile Tada düzeltmeli sekant:
+
+            Y = (1 − 0,025α² + 0,06α⁴)·√sec(πα/2)
+
+        (Tada, Paris & Irwin, The Stress Analysis of Cracks Handbook; Isida
+        çözümüne binde bir mertebesinde — ezberden, bu oturumda birincil
+        metinden doğrulanmadı.) α → 0'da Y → 1 (sonsuz plaka); α → 1'de
+        (net kesit sıfır) Y → ∞.
+
+        Eski kod √sec(πa/2W)'yi W TAM genişlikken kullanıyordu; bu, formülün
+        yarı genişlikle yazılmış hâlidir ve tam genişlikte K_I'yı 2a/W=0,5'te
+        %12 düşük verir; 0,7'de iki formül arasında da sıçrıyordu (denetim
+        2026-10-27, P6).
+
+        Args:
+            a_W: a/W (a yarı çatlak boyu, W tam genişlik); 0 ≤ a/W < 0,5.
         """
-        if a_W < 0.7:
-            # Secant yaklaşımı
-            Y = math.sqrt(1 / math.cos(math.pi * a_W / 2))
-        else:
-            # Feddersen formülü
-            Y = math.sqrt(1 / math.cos(math.pi * a_W / 2)) * \
-                (1 - 0.025 * a_W**2 + 0.06 * a_W**4)
-        return Y
+        alpha = 2.0 * a_W
+        if not 0.0 <= alpha < 1.0:
+            raise ValueError(
+                f"Merkez çatlak panelden uzun: 2a/W = {alpha:.4g} ≥ 1 "
+                f"(a yarı çatlak boyu, W tam genişlik).")
+        return (1 - 0.025 * alpha**2 + 0.06 * alpha**4) * \
+            math.sqrt(1 / math.cos(math.pi * alpha / 2))
     
     def geometry_factor_edge(self, a_W: float) -> float:
         """
-        Kenar çatlağı için geometri faktörü.
+        Kenar çatlağı için geometri faktörü (tek kenar çentikli çekme).
         
         Y = 1.12 - 0.231(a/W) + 10.55(a/W)² - 21.72(a/W)³ + 30.39(a/W)⁴
+
+        a çatlak derinliği, W tam genişlik; polinom a/W ≤ 0,6'da geçerlidir
+        (Tada el kitabı), ötesinde uyarı verilir.
         """
+        if a_W > 0.6:
+            warnings.warn(f"Kenar çatlak polinomu a/W ≤ 0,6 için geçerli; "
+                          f"a/W = {a_W:.3g}'te sonuç güvenilir değil.")
         Y = 1.12 - 0.231 * a_W + 10.55 * a_W**2 - \
             21.72 * a_W**3 + 30.39 * a_W**4
         return Y

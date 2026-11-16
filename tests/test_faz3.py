@@ -85,12 +85,19 @@ def test_modal_frequencies():
 
 def test_crack_sif():
     """Kırılma mekaniği: K_I = σ√(πa)·Y(a/W) (merkez çatlak, secant
-    geometri faktörü) ve J = K²(1-ν²)/E (düzlem şekil değiştirme)."""
+    geometri faktörü) ve J = K²(1-ν²)/E (düzlem şekil değiştirme).
+
+    2026-11-16 (Ç6/P6): W TAM genişlik; merkez çatlak α = 2a/W ile Tada
+    formülü. Eski referans √sec(πa/2W) yarı genişlik formuydu ve kodla aynı
+    hatayı paylaştığı için yakalayamıyordu; bağımsız dayanaklar
+    tests/test_catlak_genislik.py'de (net kesit limiti, Feddersen sekantı)."""
     a, W = 0.01, 0.1  # a/W = 0.1
     sigma = 100e6
     neuron = CrackNeuron(material=STEEL, crack_length=a, width=W)
 
-    Y_ref = math.sqrt(1 / math.cos(math.pi * (a / W) / 2))
+    alpha = 2 * a / W
+    Y_ref = (1 - 0.025 * alpha**2 + 0.06 * alpha**4) * \
+        math.sqrt(1 / math.cos(math.pi * alpha / 2))
     K_ref = sigma * math.sqrt(math.pi * a) * Y_ref
     K = neuron.K_I(sigma, crack_type="center")
     assert abs(K - K_ref) / K_ref < 1e-9, f"K_I={K:.4e} vs {K_ref:.4e}"
