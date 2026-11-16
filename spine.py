@@ -1119,19 +1119,26 @@ class StressNeuron(nn.Module):
             raise NotImplementedError(self.disabled_reason)
 
     def forward(self, eps_xx: torch.Tensor, eps_yy: torch.Tensor,
-                gamma_xy: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                gamma_xy: torch.Tensor,
+                E_scale=None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Strain → Stress dönüşümü.
 
         Args:
             eps_xx, eps_yy: Normal strainler
             gamma_xy: Kayma straini
+            E_scale: isteğe bağlı E çarpanı (tensör olabilir; gradyan akar).
+                StaticNeuron.solve_navier'e verilen stiffness_scale ile aynı
+                değer verilirse ölçekli çözümün gerilmesi fiziksel kalır
+                (saf eğilmede E'den bağımsız; denetim 2026-10-27, A12).
 
         Returns:
             (sigma_xx, sigma_yy, sigma_xy): Gerilme bileşenleri
         """
         self._check_enabled()
         E = self.E * self.E_modulator
+        if E_scale is not None:
+            E = E * E_scale
         nu = self.nu * self.nu_modulator
 
         # Düzlem gerilme katsayıları
@@ -1186,7 +1193,8 @@ class StressNeuron(nn.Module):
                              membrane_yy: float = 0.0,
                              vm_eps: float = 0.0,
                              explain: bool = False,
-                             label: str = "") -> Dict[str, torch.Tensor]:
+                             label: str = "",
+                             E_scale=None) -> Dict[str, torch.Tensor]:
         r"""
         Plaka yüzeyindeki toplam gerilme: eğilme + düzlem içi (membran).
 
@@ -1211,7 +1219,7 @@ class StressNeuron(nn.Module):
         self._check_enabled()
         eps_xx, eps_yy, gamma_xy = self.surface_strain(
             kappa_xx, kappa_yy, kappa_xy, z)
-        s_xx_b, s_yy_b, s_xy = self.forward(eps_xx, eps_yy, gamma_xy)
+        s_xx_b, s_yy_b, s_xy = self.forward(eps_xx, eps_yy, gamma_xy, E_scale=E_scale)
 
         sigma_xx = s_xx_b + membrane_xx
         sigma_yy = s_yy_b + membrane_yy
@@ -1253,7 +1261,8 @@ class StressNeuron(nn.Module):
                                       membrane_yy: float = 0.0,
                                       vm_eps: float = 0.0,
                                       explain: bool = False,
-                                      label: str = "") -> Dict[str, torch.Tensor]:
+                                      label: str = "",
+                                      E_scale=None) -> Dict[str, torch.Tensor]:
         r"""
         İki yüzey (z = ±h/2) gerilme zarfı: noktasal en büyük von Mises.
 
@@ -1278,10 +1287,12 @@ class StressNeuron(nn.Module):
         """
         top = self.plate_surface_stress(kappa_xx, kappa_yy, kappa_xy, z=h / 2,
                                         membrane_xx=membrane_xx,
-                                        membrane_yy=membrane_yy, vm_eps=vm_eps)
+                                        membrane_yy=membrane_yy, vm_eps=vm_eps,
+                                        E_scale=E_scale)
         bottom = self.plate_surface_stress(kappa_xx, kappa_yy, kappa_xy, z=-h / 2,
                                            membrane_xx=membrane_xx,
-                                           membrane_yy=membrane_yy, vm_eps=vm_eps)
+                                           membrane_yy=membrane_yy, vm_eps=vm_eps,
+                                           E_scale=E_scale)
         alt_kritik = bottom['sigma_vm'] > top['sigma_vm']
         sigma_vm = torch.where(alt_kritik, bottom['sigma_vm'], top['sigma_vm'])
         face = torch.where(alt_kritik, -1, 1).to(torch.int8)
@@ -1571,7 +1582,10 @@ class StaticNeuron(nn.Module):
                 idi ve 0,99 ≤ r < 1'de büyütmeyi sessizce 100'de kesiyordu
                 (r = 0,999'da doğrusu 1000; güvensiz — denetim 2026-10-27,
                 P2/A15). Açıkça verilirse uygulanır ama uyarı verilir.
-            stiffness_scale: Rijitliği çarpan opsiyonel tensör. Verilmezse
+            stiffness_scale: Elastisite modülü çarpanı s (E → s·E; ν ve h
+                sabit): D ve kayma modülü G birlikte ölçeklenir, yani sonuç
+                E' = s·E ile kurulmuş modelle aynıdır. Gerilmeyi aynı çözümden
+                alırken StressNeuron'a da `E_scale=s` verin. Verilmezse
                 modülün kendi `stiffness_modulator` parametresi kullanılır.
                 Ters problemde dışarıdan optimize edilen bir değişkeni
                 buradan geçirin — `stiffness_modulator`'ı yeni bir
@@ -1594,7 +1608,10 @@ class StaticNeuron(nn.Module):
                  else stiffness_scale)
         D = self.D * olcek
         E, nu, h = self.material.E, self.material.nu, self.material.h
-        G = E / (2 * (1 + nu))
+        # Ölçek bir E çarpanıdır (E → s·E; ν, h sabit): D ile birlikte kayma
+        # modülü G de ölçeklenir. Eskiden yalnız D ölçekleniyordu; Mindlin
+        # çarpanı 1 + sD/(κGh) yapay olarak ölçeğe bağlı çıkıyordu (A12).
+        G = E / (2 * (1 + nu)) * olcek
         kappa_s = 5.0 / 6.0
 
         X, Y = self.X, self.Y
