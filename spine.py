@@ -602,7 +602,13 @@ def plate_critical_load(D, Lx: float, Ly: float,
             raise ValueError("mindlin=True için E, nu ve h verilmeli.")
         G = E / (2 * (1 + nu))
         kappa_s = 5.0 / 6.0
-        N_cr = N_cr_kirchhoff / (1 + N_cr_kirchhoff / (kappa_s * G * h))
+        # FSDT (Mindlin-Reissner), basit mesnetli Navier modu:
+        #   N_x α_m² + N_y α_n² = D s² / (1 + D s/(κ_s G h)),  s = α_m² + α_n²
+        # ⇒ her yükleme tipinde N_cr = N_cr_K / (1 + D s/(κ_s G h)).
+        # Eski form N_K/(1 + N_K/(κ_s G h)) yalnız iki eksenli yükte (N_K = D s)
+        # aynıydı; tek eksenlide yükü %5–13 fazla düşürüyordu (denetim
+        # 2026-10-27, A2). İki eksenlide işlem sırası eskisiyle bit-bit aynı.
+        N_cr = N_cr_kirchhoff / (1 + D * s / (kappa_s * G * h))
 
     return N_cr, N_cr_kirchhoff
 
@@ -827,8 +833,8 @@ class BucklingNeuron(nn.Module):
             m, n: Burkulma mod numaraları (x ve y yönünde yarım dalga sayısı).
             loading: 'uniaxial' (tek eksenli) veya 'biaxial' (iki eksenli).
             direction: uniaxial halde yükün yönü — 'x' veya 'y'.
-            mindlin: True ise enine kayma esnekliği (Mindlin-Reissner)
-                düzeltmesi uygulanır: N_cr ← N_cr/(1 + N_cr/(κ_s·G·h)).
+            mindlin: True ise enine kayma esnekliği (Mindlin-Reissner, FSDT)
+                düzeltmesi uygulanır: N_cr ← N_cr/(1 + D(α_m²+α_n²)/(κ_s·G·h)).
                 Kalın plakalarda kritik yükü düşürür.
             explain: True ise her ara adım sayısal değerleriyle yazdırılır.
             label: explain çıktısında problemi etiketler.
@@ -893,7 +899,7 @@ class BucklingNeuron(nn.Module):
         if mindlin:
             G = self.material.E / (2 * (1 + self.material.nu))
             print(f"    Mindlin kayma düzeltmesi (κ_s=5/6, G={G:.4g} Pa):")
-            print(f"      N_cr ← N_cr/(1+N_cr/(κ_s·G·h)) = {N_cr:.6g} N/m"
+            print(f"      N_cr ← N_cr/(1+D(α_m²+α_n²)/(κ_s·G·h)) = {N_cr:.6g} N/m"
                   f"   (düşüş %{100*(1-N_cr/N_cr_kirchhoff):.3f})")
         print(f"    → N_cr = {N_cr:.6g} N/m  ({N_cr/1e3:.4g} kN/m)")
         print(sep)
@@ -1600,13 +1606,12 @@ class StaticNeuron(nn.Module):
                 # tensördür; karşılaştırmalar .item() ile yapılır ama büyütme
                 # çarpanı torch işlemleriyle kurulur, böylece gradyan korunur)
                 r_mn = (N_x * alpha_m ** 2 + N_y * alpha_n ** 2) / (D * s ** 2)
-                if pdelta_mindlin and r_mn.detach().item() > 0.0:
-                    # Yük vektörü yönündeki kritik büyüklük ve onun Mindlin
-                    # düzeltmesi:  N_cr ← N_cr/(1+N_cr/(κ_s·G·h))
-                    #   ⇒  r ← r·(1 + N_cr/(κ_s·G·h))
-                    N_mag = max(abs(N_x), abs(N_y))
-                    N_cr_mn = N_mag / r_mn
-                    r_mn = r_mn * (1.0 + N_cr_mn / (kappa_s * G * h))
+                if pdelta_mindlin:
+                    # FSDT: W = W₀·(1 + sD/(κ_s G h)) / (1 − r_K·(1 + sD/(κ_s G h)))
+                    # ⇒ r ← r·(1 + sD/(κ_s G h)), yükleme tipinden ve işaretten
+                    # bağımsız. Eski çarpan (1 + N_cr/(κ_s G h)) yalnız iki
+                    # eksenli yükte aynıydı (denetim 2026-10-27, A2).
+                    r_mn = r_mn * (1.0 + s * D / (kappa_s * G * h))
                 r_mn_val = r_mn.detach().item()
                 r_max = max(r_max, r_mn_val)
                 if r_mn_val < 1.0:
